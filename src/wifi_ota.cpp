@@ -7,10 +7,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <mqtt_client.h>
+#include <nvs_flash.h>
+#include <string>
 
 #include "card_ui.hpp"
 #include "espbase/boot/network_logger.hpp"
-#include "espbase/esp_timer.hpp"
 #include "espbase/main_loop.hpp"
 #include "halpp/display/default_display.hpp"
 #include "halpp/network/default_network.hpp"
@@ -36,16 +37,53 @@ HAPPY_DEFINE_DEVICE(cardie_device, HAPPY::Transports::MqttDevice,
 namespace cardie {
 namespace {
 
-constexpr uint32_t kWifiIdleTimeoutMs = 120000;  // 2 minutes before returning to deep sleep
+constexpr uint32_t kWifiIdleTimeoutMs = 180000;  // 3 minutes before returning to deep sleep
 constexpr uint32_t kDefaultSleepSec = 300;       // 5 minutes
+constexpr uint32_t kHeartbeatMs = 250;
+
+std::string g_pending_qr;
+char g_pending_ip[IP4ADDR_STRLEN_MAX] = {};
+bool g_led_state = false;
+uint32_t g_elapsed_ms = 0;
+bool g_boot_released = false;
+
+void init_nvs_for_wifi() {
+  esp_err_t err = nvs_flash_init();
+  if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    ESP_LOGW(TAG, "Erasing NVS flash partition (%s)", esp_err_to_name(err));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_flash_erase());
+    err = nvs_flash_init();
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "nvs_flash_init failed: %s", esp_err_to_name(err));
+  }
+}
+
+void render_pending_qr_on_main_loop(void*) {
+  g_elapsed_ms = 0;
+  ESP_LOGI(TAG, "Rendering Wi-Fi DPP provisioning QR code on e-Paper");
+  render_qr_card("Scan to Provision Wi-Fi", g_pending_qr);
+  halpp::default_display()
+      .refresh_async(halpp::EpdRefreshMode::Fast)
+      .log_error(TAG, "refresh_async(QR) failed");
+}
+
+void render_ready_on_main_loop(void*) {
+  g_elapsed_ms = 0;
+  char msg[96];
+  std::snprintf(msg, sizeof(msg), "IP: %s\n\nReady for NTP / OTA.\nPress BOOT to sleep.",
+                g_pending_ip);
+  render_status_card("Wi-Fi Ready", msg, 0xFFE600);
+  halpp::default_display()
+      .refresh_async(halpp::EpdRefreshMode::Fast)
+      .log_error(TAG, "refresh_async(Ready) failed");
+}
 
 class CardieNetwork : public DefaultNetwork {
  public:
   void provision(const std::string& qrcode) override {
-    ESP_LOGI(TAG, "Displaying Wi-Fi DPP provisioning QR code");
-    render_qr_card("Scan to Provision Wi-Fi", qrcode);
-    halpp::default_display().set_refresh_mode(halpp::EpdRefreshMode::Fast);
-    halpp::Display::instance().refresh_now();
+    g_pending_qr = qrcode;
+    main_loop.push_func(&render_pending_qr_on_main_loop, nullptr);
   }
 
   void network_ready(const esp_netif_ip_info_t& ip_info) override {
@@ -71,15 +109,8 @@ class CardieNetwork : public DefaultNetwork {
     ESP_LOGI(TAG, "No src/network/mqtt_config.h defined; running Wi-Fi + NTP + HTTP log mode");
 #endif
 
-    char ip_str[IP4ADDR_STRLEN_MAX];
-    esp_ip4addr_ntoa(&ip_info.ip, ip_str, sizeof(ip_str));
-
-    char msg[96];
-    std::snprintf(msg, sizeof(msg), "IP: %s\n\nReady for NTP / OTA.\nPress BOOT to sleep.",
-                  ip_str);
-    render_status_card("Wi-Fi Ready", msg, 0xFFE600);
-    halpp::default_display().set_refresh_mode(halpp::EpdRefreshMode::Fast);
-    halpp::Display::instance().refresh_now();
+    esp_ip4addr_ntoa(&ip_info.ip, g_pending_ip, sizeof(g_pending_ip));
+    main_loop.push_func(&render_ready_on_main_loop, nullptr);
   }
 
  private:
@@ -87,13 +118,10 @@ class CardieNetwork : public DefaultNetwork {
 };
 
 constinit CardieNetwork g_network;
-bool g_led_state = false;
-uint32_t g_elapsed_ms = 0;
-bool g_boot_released = false;
 
 void on_ntp_synced(struct timeval* /*tv*/) {
   time_t now = 0;
-  struct tm local_tm {};
+  struct tm local_tm{};
   time(&now);
   localtime_r(&now, &local_tm);
 
@@ -108,8 +136,26 @@ void on_ntp_synced(struct timeval* /*tv*/) {
   }
 }
 
+[[noreturn]] void sleep_from_wifi_mode() {
+  // Wait for BOOT button release so EXT1 ANY_LOW doesn't immediately re-wake the chip.
+  while (halpp::BoardPower::is_boot_button_pressed()) {
+    vTaskDelay(pdMS_TO_TICKS(20) + 1);
+  }
+  vTaskDelay(pdMS_TO_TICKS(50) + 1);
+
+  // Let any in-flight e-Paper waveform finish cleanly before cutting power.
+  halpp::default_display().wait_for_commit();
+
+  if (halpp::Pcf85063A::has_default_instance()) {
+    halpp::Pcf85063A::default_instance()
+        .set_alarm_in_seconds(kDefaultSleepSec)
+        .log_error(TAG, "set_alarm_in_seconds");
+  }
+  halpp::BoardPower::enter_deep_sleep();
+}
+
 void on_heartbeat_main_loop(void*) {
-  g_elapsed_ms += 250;
+  g_elapsed_ms += kHeartbeatMs;
   if ((g_elapsed_ms % 500) == 0) {
     g_led_state = !g_led_state;
     halpp::BoardPower::set_status_led(g_led_state);
@@ -119,28 +165,18 @@ void on_heartbeat_main_loop(void*) {
   if (!boot_pressed) {
     g_boot_released = true;
   } else if (g_boot_released) {
-    ESP_LOGI(TAG, "BOOT pressed; exiting Wi-Fi/OTA mode to deep sleep");
-    if (halpp::Pcf85063A::has_default_instance()) {
-      halpp::Pcf85063A::default_instance()
-          .set_alarm_in_seconds(kDefaultSleepSec)
-          .log_error(TAG, "set_alarm_in_seconds");
-    }
-    halpp::BoardPower::enter_deep_sleep();
+    ESP_LOGI(TAG, "BOOT pressed; waiting for release before deep sleep");
+    sleep_from_wifi_mode();
   }
 
   if (g_elapsed_ms >= kWifiIdleTimeoutMs) {
     ESP_LOGI(TAG, "Wi-Fi/OTA idle timeout reached; returning to deep sleep");
-    if (halpp::Pcf85063A::has_default_instance()) {
-      halpp::Pcf85063A::default_instance()
-          .set_alarm_in_seconds(kDefaultSleepSec)
-          .log_error(TAG, "set_alarm_in_seconds");
-    }
-    halpp::BoardPower::enter_deep_sleep();
+    sleep_from_wifi_mode();
   }
-}
 
-void on_heartbeat_timer() {
-  main_loop.push_func(&on_heartbeat_main_loop, nullptr);
+  // Self-reschedule on main_loop so ticks naturally have backpressure and can never flood the
+  // queue.
+  main_loop.post_delayed_func(kHeartbeatMs, &on_heartbeat_main_loop, nullptr);
 }
 
 }  // namespace
@@ -149,21 +185,20 @@ void on_heartbeat_timer() {
   ESP_LOGI(TAG, "Entering on-demand Wi-Fi / OTA mode");
   halpp::BoardPower::set_status_led(true);
 
+  init_nvs_for_wifi();
   initialize_network_logger(4096, false);
   esp_log_level_set("wifi", ESP_LOG_WARN);
   esp_log_level_set("wifi_init", ESP_LOG_WARN);
 
   render_status_card("Wi-Fi / OTA", "Connecting to Wi-Fi...\nSyncing NTP & OTA.", 0xFFE600);
-  halpp::default_display().set_refresh_mode(halpp::EpdRefreshMode::Fast);
-  halpp::Display::instance().refresh_now();
+  halpp::default_display()
+      .refresh_async(halpp::EpdRefreshMode::Fast)
+      .log_error(TAG, "refresh_async(Connecting) failed");
 
   g_network.time_sync_callback = &on_ntp_synced;
   g_network.start().log_error(TAG, "DefaultNetwork::start failed");
 
-  static EspTimer heartbeat;
-  heartbeat.create<&on_heartbeat_timer>("wifi_ota_hb").log_error(TAG, "heartbeat timer create");
-  heartbeat.start_periodic(250);
-
+  main_loop.post_delayed_func(kHeartbeatMs, &on_heartbeat_main_loop, nullptr);
   main_loop.run_forever();
   halpp::BoardPower::enter_deep_sleep();
 }
