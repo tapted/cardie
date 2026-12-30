@@ -1,0 +1,19 @@
+---
+Language: Cpp
+BasedOnStyle: Google
+
+DerivePointerAlignment: false
+PointerAlignment: Left
+
+SortIncludes: true
+IncludeIsMainRegex: '(_test|_sdl|_esp32)?$'
+IncludeBlocks: Regroup
+
+ColumnLimit: 100
+AllowShortFunctionsOnASingleLine: InlineOnly
+
+IncludeCategories:
+  - Regex: '^<.*>'
+    Priority: 1
+  - Regex: '^".*"'
+    Priority: 2
