@@ -35,6 +35,7 @@ idf_component_register(
         esp_driver_i2s
         esp_driver_ledc
         esp_driver_spi
+        esp_driver_usb_serial_jtag
         esp_http_server
         esp_https_ota
         esp_hw_support

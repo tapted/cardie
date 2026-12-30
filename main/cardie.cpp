@@ -1,11 +1,13 @@
 #include <cstdlib>
 #include <ctime>
+#include <driver/usb_serial_jtag.h>
 #include <esp_attr.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 #include "card_ui.hpp"
+#include "espbase/boot/delayed_pm_enable.hpp"
 #include "halpp/battery/battery.hpp"
 #include "halpp/display/default_display.hpp"
 #include "halpp/display/display.hpp"
@@ -16,8 +18,8 @@
 #include "wifi_ota.hpp"
 
 static constexpr char TAG[] = "cardie";
-static constexpr uint32_t kSleepIntervalSec = 300;   // 5-minute periodic RTC wake
-static constexpr uint32_t kPwrLongPressMs = 1800;    // Hold PWR ~1.8 s to hard power off
+static constexpr uint32_t kSleepIntervalSec = 300;  // 5-minute periodic RTC wake
+static constexpr uint32_t kPwrLongPressMs = 1800;   // Hold PWR ~1.8 s to hard power off
 
 // Persists across ESP32 deep sleep (reset on cold boot / hard power-off).
 static RTC_DATA_ATTR uint32_t s_wake_count = 0;
@@ -40,10 +42,21 @@ extern "C" void app_main(void) {
   // 1. Latch VBAT MOSFET immediately so battery-powered boots stay energized.
   halpp::BoardPower::latch_vbat();
 
+  // Enable immediate DFS + automatic light sleep on battery so the ~17-20 s e-Paper refresh wait
+  // runs at ~1 mA. When a USB host is attached, keep light sleep OFF so native USB flashing and
+  // serial monitoring stay alive without needing manual download mode.
+  const bool usb_connected = usb_serial_jtag_is_connected();
+  delayed_pm_enable({
+      .boot_window_ms = 0,
+      .pin_boot = halpp::config::System::PIN_BOOT,
+      .disable_sleep_on_gpio0_press = false,
+      .light_sleep_enable = !usb_connected,
+  });
+
   const halpp::WakeSource wake = halpp::BoardPower::wakeup_source();
   ++s_wake_count;
-  ESP_LOGI(TAG, "Cardie boot #%lu (wake=%s)", static_cast<unsigned long>(s_wake_count),
-           halpp::wake_source_name(wake));
+  ESP_LOGI(TAG, "Cardie boot #%lu (wake=%s, usb=%s)", static_cast<unsigned long>(s_wake_count),
+           halpp::wake_source_name(wake), usb_connected ? "yes" : "no");
 
   // 2. Initialize low-power peripherals (I2C, RTC, SHTC3, Battery ADC, e-Paper + LVGL).
   (void)I2CMaster::instance();
@@ -114,7 +127,8 @@ extern "C" void app_main(void) {
 
   // 6. Schedule next RTC alarm and enter deep sleep (holding BAT_Control HIGH for RTC_INT wake).
   if (halpp::Pcf85063A::has_default_instance()) {
-    if (EspError err = halpp::Pcf85063A::default_instance().set_alarm_in_seconds(kSleepIntervalSec)) {
+    if (EspError err =
+            halpp::Pcf85063A::default_instance().set_alarm_in_seconds(kSleepIntervalSec)) {
       err.log(TAG, "Failed to arm PCF85063A alarm; falling back to ESP32 timer wakeup");
       halpp::BoardPower::enter_deep_sleep({
           .timer_wakeup_us = static_cast<uint64_t>(kSleepIntervalSec) * 1000000ULL,
