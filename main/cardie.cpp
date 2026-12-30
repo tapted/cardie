@@ -42,21 +42,22 @@ extern "C" void app_main(void) {
   // 1. Latch VBAT MOSFET immediately so battery-powered boots stay energized.
   halpp::BoardPower::latch_vbat();
 
-  // Enable immediate DFS + automatic light sleep on battery so the ~17-20 s e-Paper refresh wait
-  // runs at ~1 mA. When a USB host is attached, keep light sleep OFF so native USB flashing and
-  // serial monitoring stay alive without needing manual download mode.
-  const bool usb_connected = usb_serial_jtag_is_connected();
-  delayed_pm_enable({
-      .boot_window_ms = 0,
-      .pin_boot = halpp::config::System::PIN_BOOT,
-      .disable_sleep_on_gpio0_press = false,
-      .light_sleep_enable = !usb_connected,
-  });
-
   const halpp::WakeSource wake = halpp::BoardPower::wakeup_source();
   ++s_wake_count;
+
+  // Enable DFS + automatic light sleep so the ~17-20 s e-Paper refresh wait runs at ~1 mA on
+  // battery. CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y holds ESP_PM_NO_LIGHT_SLEEP whenever a USB
+  // host is sending SOFs, and a 1 s boot window ensures Windows finishes USB re-enumeration after
+  // any deep-sleep wake before light sleep can engage.
+  delayed_pm_enable({
+      .boot_window_ms = 1000,
+      .pin_boot = halpp::config::System::PIN_BOOT,
+      .disable_sleep_on_gpio0_press = false,
+      .light_sleep_enable = true,
+  });
+
   ESP_LOGI(TAG, "Cardie boot #%lu (wake=%s, usb=%s)", static_cast<unsigned long>(s_wake_count),
-           halpp::wake_source_name(wake), usb_connected ? "yes" : "no");
+           halpp::wake_source_name(wake), usb_serial_jtag_is_connected() ? "yes" : "no");
 
   // 2. Initialize low-power peripherals (I2C, RTC, SHTC3, Battery ADC, e-Paper + LVGL).
   (void)I2CMaster::instance();
