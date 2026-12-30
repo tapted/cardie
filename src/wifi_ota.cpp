@@ -134,6 +134,16 @@ void on_ntp_synced(struct timeval* /*tv*/) {
                local_tm.tm_sec);
     }
   }
+
+  g_elapsed_ms = 0;
+  char msg[112];
+  std::snprintf(msg, sizeof(msg), "IP: %s\nRTC: %02d:%02d:%02d\n\nReady for OTA.\nBOOT to sleep.",
+                g_pending_ip[0] ? g_pending_ip : "-", local_tm.tm_hour, local_tm.tm_min,
+                local_tm.tm_sec);
+  render_status_card("NTP Synced", msg, 0xFFE600);
+  halpp::default_display()
+      .refresh_async(halpp::EpdRefreshMode::Fast)
+      .log_error(TAG, "refresh_async(NTP) failed");
 }
 
 [[noreturn]] void sleep_from_wifi_mode() {
