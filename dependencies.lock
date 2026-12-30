@@ -1,4 +1,14 @@
 dependencies:
+  espeak_ng:
+    component_hash: d68f67a31362e86eba2c7e006a1b6566271375f8812242fff44731dc3ebdbcdd
+    dependencies:
+    - name: idf
+      version: '>=5.5.0'
+    source:
+      git: https://github.com/tapted/espeak-ng.git
+      path: .
+      type: git
+    version: 406b2d7c425d6575650ee299251c6a4b521dd9ed
   espressif/mqtt:
     component_hash: ffe3c2866ca7c7db72b93ce6103026036ad21f6fa6efe03ae68d054f2cc4e18d
     dependencies:
@@ -65,11 +75,12 @@ dependencies:
       type: git
     version: 98d6261b0c31ce0bc6666c97e1b124463fe4cab4
 direct_dependencies:
+- espeak_ng
 - espressif/mqtt
 - idf
 - joltwallet/littlefs
 - lvgl/lvgl
 - stack_json
-manifest_hash: 376f1994b93449f60f9d50a1921e8fd8ac964d0b4720021860efc72b689b0840
+manifest_hash: c322f62fe30d8250be33c2185e4ce98476e818f50e1e32264517d9410f339611
 target: esp32s3
 version: 3.0.0

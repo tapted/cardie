@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <driver/usb_serial_jtag.h>
@@ -15,6 +16,7 @@
 #include "halpp/rtc/pcf85063.hpp"
 #include "halpp/sensors/shtc3.hpp"
 #include "halpp/system/board_power.hpp"
+#include "tts.hpp"
 #include "wifi_ota.hpp"
 
 static constexpr char TAG[] = "cardie";
@@ -124,7 +126,23 @@ extern "C" void app_main(void) {
 
   cardie::render_sensor_card(data);
   halpp::default_display().set_refresh_mode(halpp::EpdRefreshMode::Standard);
-  halpp::Display::instance().refresh_now();
+  halpp::default_display().refresh_async().log_error(TAG, "refresh_async failed");
+
+  // Speak the temperature in parallel with the ~20 s e-Paper refresh (skipping quiet hours
+  // 20:30-07:00 unless explicitly woken by the PWR button), then power down the audio rail so the
+  // remaining refresh wait uses light sleep.
+  if (data.temp_c.has_value()) {
+    const bool bypass_quiet = (wake == halpp::WakeSource::PwrButton);
+    if (!bypass_quiet && cardie::is_quiet_hours(data.rtc_time, data.rtc_valid)) {
+      ESP_LOGI(TAG, "Quiet hours (20:30-07:00); skipping temperature announcement");
+    } else {
+      char phrase[64];
+      std::snprintf(phrase, sizeof(phrase), "The temperature is %.1f degrees.", *data.temp_c);
+      cardie::speak_blocking(phrase).log_error(TAG, "speak_blocking failed");
+    }
+  }
+
+  halpp::default_display().wait_for_commit();
 
   // 6. Schedule next RTC alarm and enter deep sleep (holding BAT_Control HIGH for RTC_INT wake).
   if (halpp::Pcf85063A::has_default_instance()) {

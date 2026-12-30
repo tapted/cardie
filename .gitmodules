@@ -13,3 +13,6 @@
 	path = deps/lvly
 	url = https://github.com/tapted/lvly.git
 	branch = main
+[submodule "deps/sanoTTS"]
+	path = deps/sanoTTS
+	url = https://github.com/Ampixa/sanoTTS.git
