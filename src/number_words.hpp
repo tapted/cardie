@@ -9,15 +9,13 @@ namespace cardie {
 namespace detail {
 
 inline constexpr std::array<std::string_view, 20> kOnesWords = {
-    "zero",     "one",       "two",      "three",    "four",
-    "five",     "six",       "seven",    "eight",    "nine",
-    "ten",      "eleven",    "twelve",   "thirteen", "fourteen",
-    "fifteen",  "sixteen",   "seventeen", "eighteen", "nineteen",
+    "zero",     "one",     "two",     "three",     "four",     "fiive",     "six",
+    "seven",    "eight",   "niine",   "ten",       "eleven",   "twelve",    "thirteen",
+    "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "niineteen",
 };
 
 inline constexpr std::array<std::string_view, 10> kTensWords = {
-    "",      "",      "twenty",  "thirty", "forty",
-    "fifty", "sixty", "seventy", "eighty", "ninety",
+    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "niinety",
 };
 
 constexpr void append_under_1000(std::string& out, int n) {
@@ -91,18 +89,18 @@ constexpr std::string decimal_to_words(float value, bool omit_point_zero = true)
 }
 
 static_assert(decimal_to_words(0.0f) == "zero");
-static_assert(decimal_to_words(0.5f) == "zero point five");
+static_assert(decimal_to_words(0.5f) == "zero point fiive");
 static_assert(decimal_to_words(1.0f) == "one");
 static_assert(decimal_to_words(11.4f) == "eleven point four");
-static_assert(decimal_to_words(19.9f) == "nineteen point nine");
+static_assert(decimal_to_words(19.9f) == "niineteen point niine");
 static_assert(decimal_to_words(20.0f) == "twenty");
-static_assert(decimal_to_words(28.5f) == "twenty-eight point five");
+static_assert(decimal_to_words(28.5f) == "twenty-eight point fiive");
 static_assert(decimal_to_words(28.0f, false) == "twenty-eight point zero");
-static_assert(decimal_to_words(28.96f) == "twenty-nine");
+static_assert(decimal_to_words(28.96f) == "twenty-niine");
 static_assert(decimal_to_words(40.0f) == "forty");
 static_assert(decimal_to_words(-0.04f) == "zero");
 static_assert(decimal_to_words(-3.2f) == "minus three point two");
 static_assert(int_to_words(100) == "one hundred");
-static_assert(int_to_words(105) == "one hundred five");
+static_assert(int_to_words(105) == "one hundred fiive");
 
 }  // namespace cardie
