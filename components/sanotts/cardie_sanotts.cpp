@@ -30,11 +30,16 @@ namespace {
 
 constexpr char TAG[] = "cardie::sanotts";
 
-// eSpeak MakePhonemeList uses ~32 KiB of stack for ph_list3[1000] plus TranslateClause frames.
-constexpr uint32_t kWorkerStackBytes = 48 * 1024;
+// eSpeak MakePhonemeList uses ~47 KiB of stack; run G2P in a short-lived static task whose
+// internal-SRAM stack is freed synchronously before allocating the internal-SRAM synthesis arena.
+constexpr size_t kG2pStackBytes = 56 * 1024;
+constexpr size_t kG2pFallbackStackBytes = 48 * 1024;
+constexpr uint32_t kSynthStackBytes = 8 * 1024;
 constexpr size_t kPreferredArenaBytes = 160 * 1024;
+constexpr size_t kMinInternalArenaBytes = 48 * 1024;
 constexpr size_t kFallbackPsramArenaBytes = 256 * 1024;
-constexpr size_t kInternalReserveBytes = 32 * 1024;
+constexpr size_t kInternalReserveBytes = 24 * 1024;
+constexpr int kSntErrOom = -2;
 
 extern const uint8_t kFrontBlob[] asm("_binary_front_q8_bin_start");
 extern const uint8_t kModelBlob[] asm("_binary_model_q8_bin_start");
@@ -305,11 +310,93 @@ bool text_to_kokoro_ids(const char* text, std::vector<int32_t>& ids) {
   return ids.size() > 2;
 }
 
+struct G2pJob {
+  const char* text = nullptr;
+  std::vector<int32_t>* ids = nullptr;
+  SemaphoreHandle_t done_sem = nullptr;
+  esp_err_t result = ESP_FAIL;
+  UBaseType_t stack_hwm = 0;
+};
+
+void g2p_worker(void* arg) {
+  auto* job = static_cast<G2pJob*>(arg);
+  if (esp_err_t err = ensure_espeak_init(); err != ESP_OK) {
+    job->result = err;
+  } else if (!text_to_kokoro_ids(job->text, *job->ids)) {
+    ESP_LOGW(TAG, "G2P produced no valid tokens for \"%s\"", job->text ? job->text : "");
+    job->result = ESP_ERR_INVALID_ARG;
+  } else {
+    job->result = ESP_OK;
+  }
+  job->stack_hwm = uxTaskGetStackHighWaterMark(nullptr);
+  xSemaphoreGive(job->done_sem);
+  vTaskSuspend(nullptr);
+}
+
+esp_err_t run_g2p(const char* text, std::vector<int32_t>& ids, UBaseType_t& out_hwm) {
+  size_t stack_bytes = kG2pStackBytes;
+  auto* stack_buf = static_cast<StackType_t*>(
+      heap_caps_malloc(stack_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  if (!stack_buf) {
+    stack_bytes = kG2pFallbackStackBytes;
+    stack_buf = static_cast<StackType_t*>(
+        heap_caps_malloc(stack_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  }
+  auto* tcb_buf = static_cast<StaticTask_t*>(
+      heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  SemaphoreHandle_t sem = xSemaphoreCreateBinary();
+  if (!stack_buf || !tcb_buf || !sem) {
+    if (sem) vSemaphoreDelete(sem);
+    heap_caps_free(tcb_buf);
+    heap_caps_free(stack_buf);
+    ESP_LOGE(TAG, "Failed to allocate G2P worker resources");
+    return ESP_ERR_NO_MEM;
+  }
+
+  G2pJob job{
+      .text = text,
+      .ids = &ids,
+      .done_sem = sem,
+      .result = ESP_FAIL,
+      .stack_hwm = 0,
+  };
+
+  TaskHandle_t task = xTaskCreateStaticPinnedToCore(
+      &g2p_worker, "snt_g2p", static_cast<uint32_t>(stack_bytes / sizeof(StackType_t)), &job, 3,
+      stack_buf, tcb_buf, 0);
+  if (!task) {
+    vSemaphoreDelete(sem);
+    heap_caps_free(tcb_buf);
+    heap_caps_free(stack_buf);
+    ESP_LOGE(TAG, "Failed to create static G2P worker task");
+    return ESP_FAIL;
+  }
+
+  xSemaphoreTake(sem, portMAX_DELAY);
+  for (int tries = 0; eTaskGetState(task) != eSuspended; ++tries) {
+    if (tries < 20) {
+      taskYIELD();
+    } else {
+      vTaskDelay(1);
+    }
+  }
+  vTaskDelete(task);
+  heap_caps_free(stack_buf);
+  heap_caps_free(tcb_buf);
+  vSemaphoreDelete(sem);
+
+  out_hwm = job.stack_hwm;
+  return job.result;
+}
+
 struct SynthJob {
   const char* text = nullptr;
+  const std::vector<int32_t>* ids = nullptr;
   PcmSink sink = nullptr;
   void* user = nullptr;
   SemaphoreHandle_t done_sem = nullptr;
+  int64_t g2p_us = 0;
+  UBaseType_t g2p_hwm = 0;
   esp_err_t result = ESP_FAIL;
 };
 
@@ -345,39 +432,26 @@ int float_to_s16_cb(const float* pcm, int count, void* arg) {
 
 void synth_worker(void* arg) {
   auto* job = static_cast<SynthJob*>(arg);
+  const auto& ids = *job->ids;
 
-  if (esp_err_t err = ensure_espeak_init(); err != ESP_OK) {
-    job->result = err;
-    xSemaphoreGive(job->done_sem);
-    vTaskDelete(nullptr);
-    return;
-  }
-
-  std::vector<int32_t> ids;
-  if (!text_to_kokoro_ids(job->text, ids)) {
-    ESP_LOGW(TAG, "G2P produced no valid tokens for \"%s\"", job->text ? job->text : "");
-    job->result = ESP_ERR_INVALID_ARG;
-    xSemaphoreGive(job->done_sem);
-    vTaskDelete(nullptr);
-    return;
-  }
-
-  // Prefer internal SRAM for the bump arena so ESP32-S3 PIE SIMD runs at ~0.38x RTF;
-  // fall back to PSRAM (scalar path) if internal SRAM is tight.
+  // Prefer internal SRAM for the bump arena so ESP32-S3 PIE SIMD runs at ~0.2x RTF;
+  // fall back to PSRAM (scalar path) only if internal SRAM is tight or too small for this phrase.
   void* arena = nullptr;
   size_t arena_size = 0;
   const size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   const size_t largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-  if (free_int > kInternalReserveBytes + 96 * 1024) {
+  if (free_int > kInternalReserveBytes + kMinInternalArenaBytes) {
     arena_size = std::min({kPreferredArenaBytes, free_int - kInternalReserveBytes,
                            largest_int > 1024 ? largest_int - 1024 : 0}) &
                  ~size_t(15);
-    if (arena_size >= 96 * 1024) {
+    if (arena_size >= kMinInternalArenaBytes) {
       arena = heap_caps_aligned_alloc(16, arena_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
   }
   bool arena_internal = (arena != nullptr);
   if (!arena) {
+    ESP_LOGW(TAG, "Internal SRAM arena unavailable (free=%u B, largest=%u B); using PSRAM",
+             static_cast<unsigned>(free_int), static_cast<unsigned>(largest_int));
     arena_size = kFallbackPsramArenaBytes;
     arena = heap_caps_aligned_alloc(16, arena_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -403,8 +477,29 @@ void synth_worker(void* arg) {
   };
   const bool dual_core = snt_port_esp32s3_start_worker();
   snt_nano_stats stats = {};
-  const int rc = snt_nano_synthesize(&cfg, ids.data(), static_cast<int>(ids.size()),
-                                     &float_to_s16_cb, &bridge, &stats);
+  int rc = snt_nano_synthesize(&cfg, ids.data(), static_cast<int>(ids.size()), &float_to_s16_cb,
+                               &bridge, &stats);
+
+  // ERR_OOM happens strictly before the first PCM callback, so retrying in PSRAM is seamless.
+  if (rc == kSntErrOom && arena_internal) {
+    ESP_LOGW(TAG, "Internal SRAM arena (%u B) OOM for %u tokens; retrying in PSRAM",
+             static_cast<unsigned>(arena_size), static_cast<unsigned>(ids.size()));
+    heap_caps_free(arena);
+    arena_internal = false;
+    arena_size = kFallbackPsramArenaBytes;
+    arena = heap_caps_aligned_alloc(16, arena_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (arena) {
+      cfg.arena = arena;
+      cfg.arena_size = arena_size;
+      bridge.sink_wait_us = 0;
+      stats = {};
+      rc = snt_nano_synthesize(&cfg, ids.data(), static_cast<int>(ids.size()), &float_to_s16_cb,
+                               &bridge, &stats);
+    } else {
+      rc = -1;
+    }
+  }
+
   snt_port_esp32s3_stop_worker();
   heap_caps_free(arena);
 
@@ -422,11 +517,13 @@ void synth_worker(void* arg) {
     const float cpu_s =
         static_cast<float>(std::max<int64_t>(0, stats.elapsed_us - bridge.sink_wait_us)) / 1e6f;
     ESP_LOGI(TAG,
-             "Synthesized %.2fs in %.2fs cpu / %.2fs wall (RTF=%.2f, %d MHz, %d-core, peak=%u B %s, "
-             "stack_hwm=%lu B)",
+             "Synthesized %.2fs in %.2fs cpu / %.2fs wall (RTF=%.2f, g2p=%ldms, %d MHz, %d-core, "
+             "peak=%u/%u B %s, hwm=%lu/%lu B)",
              audio_s, cpu_s, wall_s, audio_s > 0.0f ? (cpu_s / audio_s) : 0.0f,
+             static_cast<long>(job->g2p_us / 1000),
              static_cast<int>(esp_clk_cpu_freq() / 1000000), dual_core ? 2 : 1,
-             static_cast<unsigned>(stats.arena_peak), arena_internal ? "SRAM" : "PSRAM",
+             static_cast<unsigned>(stats.arena_peak), static_cast<unsigned>(arena_size),
+             arena_internal ? "SRAM" : "PSRAM", static_cast<unsigned long>(job->g2p_hwm),
              static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
     job->result = ESP_OK;
   }
@@ -440,20 +537,31 @@ void synth_worker(void* arg) {
 esp_err_t synthesize_blocking(const char* text, PcmSink sink, void* user) {
   if (!text || !*text || !sink) return ESP_ERR_INVALID_ARG;
 
+  std::vector<int32_t> ids;
+  UBaseType_t g2p_hwm = 0;
+  const int64_t g2p_t0 = esp_timer_get_time();
+  if (esp_err_t err = run_g2p(text, ids, g2p_hwm); err != ESP_OK) {
+    return err;
+  }
+  const int64_t g2p_us = esp_timer_get_time() - g2p_t0;
+
   SemaphoreHandle_t sem = xSemaphoreCreateBinary();
   if (!sem) return ESP_ERR_NO_MEM;
 
   SynthJob job{
       .text = text,
+      .ids = &ids,
       .sink = sink,
       .user = user,
       .done_sem = sem,
+      .g2p_us = g2p_us,
+      .g2p_hwm = g2p_hwm,
       .result = ESP_FAIL,
   };
 
   // Pin synthesis coordinator to Core 0 so the Core-1 parallel worker uses g_scr[1] exclusively.
   BaseType_t ok =
-      xTaskCreatePinnedToCore(&synth_worker, "sanotts", kWorkerStackBytes, &job, 3, nullptr, 0);
+      xTaskCreatePinnedToCore(&synth_worker, "sanotts", kSynthStackBytes, &job, 3, nullptr, 0);
   if (ok != pdPASS) {
     vSemaphoreDelete(sem);
     ESP_LOGE(TAG, "Failed to spawn sanotts worker task");

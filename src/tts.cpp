@@ -9,7 +9,6 @@
 
 #include "cardie_sanotts.hpp"
 #include "espbase/pm_lock.hpp"
-#include "halpp/audio/es8311.hpp"
 #include "halpp/system/board_power.hpp"
 
 static constexpr char TAG[] = "cardie::tts";
@@ -44,48 +43,14 @@ int speaker_pcm_sink(const int16_t* samples, size_t count, void* user) {
   return ctx->cancelled() ? 1 : 0;
 }
 
-EspResult<> speak_impl(const char* text, uint8_t volume_pct,
-                       const std::atomic<bool>* cancel_flag) {
-  if (!text || !*text) return ESP_ERR_INVALID_ARG;
+void flush_trailing_silence(halpp::Es8311& speaker, const std::atomic<bool>* cancel_flag) {
   auto cancelled = [&]() {
     return cancel_flag && cancel_flag->load(std::memory_order_acquire);
   };
-  if (cancelled()) return ESP_ERR_NOT_FINISHED;
-
-  // Keep CPU at max freq and disable light sleep while synthesizing & streaming I2S DMA.
-  ScopedPmLock pm_cpu(PmLock::CpuFreqMax);
-  ScopedPmLock pm_no_ls(PmLock::NoLightSleep);
-
-  // Power up the audio island (Q6 AO3401 via PA_EN GPIO 42) and wait for ES8311 rail settle.
-  halpp::BoardPower::set_audio_power(true);
-  vTaskDelay(pdMS_TO_TICKS(25) + 1);
-
-  struct AudioRailGuard {
-    ~AudioRailGuard() { halpp::BoardPower::set_audio_power(false); }
-  } rail_guard;
-
-  if (cancelled()) return ESP_ERR_NOT_FINISHED;
-
-  halpp::Es8311 speaker;
-  if (EspError err = speaker.start_tx()) {
-    return err.log(TAG, "ES8311 start_tx failed");
+  std::array<int16_t, 512> silence{};
+  for (int i = 0; i < 6 && !cancelled(); ++i) {
+    (void)speaker.write(silence.data(), silence.size() * sizeof(int16_t), 200);
   }
-  speaker.set_hardware_volume(volume_pct).log_error(TAG, "set_hardware_volume");
-
-  ESP_LOGI(TAG, "Speaking: \"%s\" (vol=%u%%)", text, static_cast<unsigned>(volume_pct));
-  SinkCtx ctx{.speaker = &speaker, .cancel_flag = cancel_flag};
-  esp_err_t synth_err = cardie::sanotts::synthesize_blocking(text, &speaker_pcm_sink, &ctx);
-
-  // Flush ~120 ms of trailing silence so I2S DMA plays the final syllable before muting PA_CTRL.
-  if (synth_err == ESP_OK && !cancelled()) {
-    std::array<int16_t, 512> silence{};
-    for (int i = 0; i < 6 && !cancelled(); ++i) {
-      (void)speaker.write(silence.data(), silence.size() * sizeof(int16_t), 200);
-    }
-  }
-
-  speaker.end_tx(true).log_error(TAG, "ES8311 end_tx(powerdown) failed");
-  return synth_err;
 }
 
 }  // namespace
@@ -94,6 +59,15 @@ bool is_quiet_hours(const struct tm& rtc_time, bool rtc_valid) {
   if (!rtc_valid) return false;
   const int mins = rtc_time.tm_hour * 60 + rtc_time.tm_min;
   return (mins >= kQuietStartMinutes) || (mins < kQuietEndMinutes);
+}
+
+void SpeechHandle::set_keep_warm(bool enable) {
+  if (keep_warm_ == enable) return;
+  cancel_and_wait();
+  keep_warm_ = enable;
+  if (!keep_warm_) {
+    teardown_audio();
+  }
 }
 
 bool SpeechHandle::is_running() const {
@@ -109,16 +83,104 @@ EspResult<> SpeechHandle::wait() {
   return result_;
 }
 
+void SpeechHandle::release_audio() {
+  cancel_and_wait();
+  teardown_audio();
+}
+
+void SpeechHandle::teardown_audio() {
+  if (speaker_.is_running()) {
+    speaker_.end_tx(true).log_error(TAG, "ES8311 end_tx(powerdown) failed");
+  }
+  if (audio_powered_) {
+    halpp::BoardPower::set_audio_power(false);
+    audio_powered_ = false;
+  }
+  last_volume_pct_ = 0;
+}
+
+EspResult<> SpeechHandle::ensure_audio_ready(uint8_t volume_pct,
+                                             const std::atomic<bool>* cancel_flag) {
+  auto cancelled = [&]() {
+    return cancel_flag && cancel_flag->load(std::memory_order_acquire);
+  };
+  if (cancelled()) return ESP_ERR_NOT_FINISHED;
+
+  if (!audio_powered_) {
+    // Power up the audio island (Q6 AO3401 via PA_EN GPIO 42) and wait for ES8311 rail settle.
+    halpp::BoardPower::set_audio_power(true);
+    audio_powered_ = true;
+    vTaskDelay(pdMS_TO_TICKS(25) + 1);
+  }
+  if (cancelled()) return ESP_ERR_NOT_FINISHED;
+
+  if (!speaker_.is_running()) {
+    if (EspError err = speaker_.start_tx()) {
+      teardown_audio();
+      return err.log(TAG, "ES8311 start_tx failed");
+    }
+    speaker_.set_hardware_volume(volume_pct).log_error(TAG, "set_hardware_volume");
+    last_volume_pct_ = volume_pct;
+  } else if (last_volume_pct_ != volume_pct) {
+    speaker_.set_hardware_volume(volume_pct).log_error(TAG, "set_hardware_volume");
+    last_volume_pct_ = volume_pct;
+  }
+  return ESP_OK;
+}
+
+EspResult<> SpeechHandle::speak_on_handle(const char* text, uint8_t volume_pct,
+                                          const std::atomic<bool>* cancel_flag) {
+  if (!text || !*text) return ESP_ERR_INVALID_ARG;
+  auto cancelled = [&]() {
+    return cancel_flag && cancel_flag->load(std::memory_order_acquire);
+  };
+  if (cancelled()) return ESP_ERR_NOT_FINISHED;
+
+  // Keep CPU at max freq and disable light sleep while synthesizing & streaming I2S DMA.
+  ScopedPmLock pm_cpu(PmLock::CpuFreqMax);
+  ScopedPmLock pm_no_ls(PmLock::NoLightSleep);
+
+  struct AudioCleanup {
+    SpeechHandle* self;
+    bool keep;
+    ~AudioCleanup() {
+      if (!keep) self->teardown_audio();
+    }
+  } cleanup{this, keep_warm_};
+
+  if (EspError err = ensure_audio_ready(volume_pct, cancel_flag)) {
+    return err;
+  }
+
+  ESP_LOGI(TAG, "Speaking%s: \"%s\" (vol=%u%%)", cancel_flag ? " (async)" : "", text,
+           static_cast<unsigned>(volume_pct));
+  SinkCtx ctx{.speaker = &speaker_, .cancel_flag = cancel_flag};
+  esp_err_t synth_err = cardie::sanotts::synthesize_blocking(text, &speaker_pcm_sink, &ctx);
+
+  // Flush ~120 ms of trailing silence so I2S DMA plays the final syllable cleanly.
+  if (synth_err == ESP_OK && !cancelled()) {
+    flush_trailing_silence(speaker_, cancel_flag);
+  }
+  return synth_err;
+}
+
+EspResult<> SpeechHandle::speak_blocking(const char* text, uint8_t volume_pct) {
+  cancel_and_wait();
+  return speak_on_handle(text, volume_pct, nullptr);
+}
+
 void SpeechHandle::worker_entry(void* arg) {
   auto* self = static_cast<SpeechHandle*>(arg);
   SemaphoreHandle_t sem = self->done_sem_;
-  self->result_ = speak_impl(self->text_, self->volume_pct_, &self->cancel_requested_).error();
+  self->result_ =
+      self->speak_on_handle(self->text_, self->volume_pct_, &self->cancel_requested_).error();
   xSemaphoreGive(sem);
   vTaskDelete(nullptr);
 }
 
 EspResult<> speak_blocking(const char* text, uint8_t volume_pct) {
-  return speak_impl(text, volume_pct, nullptr);
+  SpeechHandle temp;
+  return temp.speak_blocking(text, volume_pct);
 }
 
 EspResult<> speak_async(SpeechHandle& handle, const char* text, uint8_t volume_pct) {
