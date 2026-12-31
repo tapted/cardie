@@ -16,6 +16,7 @@
 #include "halpp/rtc/pcf85063.hpp"
 #include "halpp/sensors/shtc3.hpp"
 #include "halpp/system/board_power.hpp"
+#include "menu.hpp"
 #include "number_words.hpp"
 #include "tts.hpp"
 #include "wifi_ota.hpp"
@@ -90,9 +91,9 @@ extern "C" void app_main(void) {
     halpp::BoardPower::power_off();
   }
 
-  // 4. BOOT button wake (or BOOT held on cold boot) -> enter on-demand Wi-Fi / NTP / OTA mode.
+  // 4. BOOT button wake (or BOOT held on cold boot) -> open single-button e-Paper menu.
   if (wake == halpp::WakeSource::BootButton || halpp::BoardPower::is_boot_button_pressed()) {
-    cardie::run_wifi_ota_mode();
+    cardie::run_menu_mode();
   }
 
   // 5. Normal offline Sensor & Clock Card cycle: sample sensors -> commit e-Paper -> deep sleep.

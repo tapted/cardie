@@ -37,6 +37,7 @@ This document captures the architecture, hardware quirks, conventions, and lesso
 - `src/`:
   - `hal/board.hpp` — inherits `halpp::boards::WaveshareEpaper154gV2` and configures `Audio` for `sanoTTS` (`SAMPLE_RATE = 24000`, `DEFAULT_VOLUME = 75`).
   - `card_ui.{hpp,cpp}` — 200×200 4-color `lvly` views (`render_sensor_card`, `render_status_card`, `render_qr_card`).
+  - `menu.{hpp,cpp}` — interactive single-button e-Paper menu (`lvly::EpdMenu`, triggered on `BOOT` wake): short press wraps selection + speaks item via `sanoTTS` + triggers coalesced async redraw; long press (~650 ms) enters submenu or activates (`Exit`, `Wi-Fi / OTA`, `Voice Memo` stub, `Display Test` PLL/PTL benchmark submenu, `Power Off`).
   - `tts.{hpp,cpp}` — powers on `PA_EN`, runs `sanoTTS` synthesis through `halpp::Es8311`, and cuts `PA_EN` when done so the rest of the e-Paper refresh uses light sleep.
   - `number_words.hpp` — decimal-to-words formatter and quiet-hours helper (20:30–07:00, bypassed when woken via `PWR` button).
   - `wifi_ota.{hpp,cpp}` — on-demand Wi-Fi / DPP QR provisioning / NTP→RTC sync / `happy` MQTT & OTA mode.
@@ -87,7 +88,7 @@ This document captures the architecture, hardware quirks, conventions, and lesso
   - **`refresh_async()` / `commit_async()`** snapshot `staging_fb_` → `pending_fb_` and signal the worker without blocking `main_loop` or holding `Display::Guard`; rapid UI updates coalesce automatically into the latest pending frame.
   - **`refresh_now()` / `commit()`** remain synchronous (submit + `wait_for_commit()`). Always call `wait_for_commit()` (also done in `Jd79660::reset()` and `sleep_from_wifi_mode()`) before entering deep sleep so `EPD3V3_EN` is never cut mid-waveform.
   - **Deep-sleep hash skip:** `s_rtc_committed_hash` and `s_rtc_has_committed` live in `RTC_DATA_ATTR` (`jd79660.cpp`), persisting across deep sleep (auto-zeroed on cold boot/flash) so wakes with identical pixels (and identical mirror/border config) skip the physical e-Paper flash completely.
-  - **Hardware mirroring & border color:** `Jd79660::mirror(mirror_x, mirror_y)` (initialized from `config::Display::{MIRROR_X, MIRROR_Y}`) programs `R00H (PSR)` bits `SHL`/`UD`; `Jd79660::set_border(EpdBorder)` programs `R50H (CDI)` (`Black`/`White`/`Yellow`/`Red`/`Floating`). Both are folded into the commit hash so changing them always triggers a refresh.
+  - **Hardware mirroring, border, & experimental PLL/PTL:** `Jd79660::mirror(mirror_x, mirror_y)` (initialized from `config::Display::{MIRROR_X, MIRROR_Y}`) programs `R00H (PSR)` bits `SHL`/`UD`; `Jd79660::set_border(EpdBorder)` programs `R50H (CDI)` (`Black`/`White`/`Yellow`/`Red`/`Floating`). Both are folded into the commit hash so changing them always triggers a refresh. Experimental `set_pll_rate(EpdPllRate)` (`R30H`, up to `Hz120`) and `set_partial_window()` (`R83H PTL`) are also exposed for benchmarking via the `Display Test` menu.
   - **Built-in EPD temp sensor & pinout:** `JD79660AA` automatically reads its internal temperature sensor on reset (`PSR` `TS_AUTO=1`, `TSE=0`) to pick the MTP waveform; `TSCL`/`TSDA` on `J10` are NC, `BS` is tied to GND (4-wire SPI), and `SDI` is write-only (no MISO).
   - **Full power-gated refresh cycle:** `EPD3V3_EN` ON (held LOW) → SPI init → HW reset (`EPD_RST` held HIGH) → `JD79660AA` init (`Standard` ~20.6 s or `Fast` ~17.5 s) → 10 KB SPI DMA (`0x10`) → `DRF` (`0x12 0x00`) with **500 ms tickless `wait_busy()` slices** + `BUSY_N` edge IRQ (keeps automatic light sleep asleep ~99.99% of the refresh without level-ISR storms) → `POF` (`0x02 0x00`) → `DSLP` (`0x07 0xA5`) → pin isolation & hold release → `EPD3V3_EN` OFF.
   - **4-color e-Paper physics:** The flashing/color-cycling during refresh is electrophoretic 4-pigment sorting, not calibration. `JD79660AA` has a single 2-bpp RAM plane and no public MCU-writable LUTs, so sub-second partial refresh is not supported on this panel.
@@ -100,7 +101,7 @@ This document captures the architecture, hardware quirks, conventions, and lesso
 ## 5. On-Demand Wi-Fi, MQTT (`happy`) & Local Credentials
 
 - Normal RTC wakes stay **100% offline** for minimal battery draw (no periodic Wi-Fi/MQTT telemetry yet; MQTT sensor entities are not yet registered in `cardie_device`).
-- Waking via `BOOT` (`GPIO 0`) enters `cardie::run_wifi_ota_mode()`:
+- Waking via `BOOT` (`GPIO 0`) opens `cardie::run_menu_mode()`; selecting **`Wi-Fi / OTA`** (long press) enters `cardie::run_wifi_ota_mode()`:
   - Initializes NVS (`nvs_flash_init()` with `NO_FREE_PAGES` / `NEW_VERSION_FOUND` erase-and-retry) before starting Wi-Fi so STA/DPP credential storage works.
   - Blinks the green status LED (`GPIO 3`), starts `DefaultNetwork` (displays a DPP provisioning QR code on e-Paper if unprovisioned), syncs NTP time into `PCF85063A` (updating the e-Paper status card to `"NTP Synced"` with the synced time), starts the HTTP network logger, optionally connects `happy` MQTT + OTA, and returns to deep sleep on `BOOT` press (waiting for `BOOT` release + 50 ms debounce and `wait_for_commit()`) or 2-minute idle timeout.
 - **Threading & backpressure rules in `wifi_ota.cpp`:**
