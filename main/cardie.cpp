@@ -9,6 +9,8 @@
 
 #include "card_ui.hpp"
 #include "espbase/boot/delayed_pm_enable.hpp"
+#include "halpp/audio/es8311.hpp"
+#include "halpp/audio/tts.hpp"
 #include "halpp/battery/battery.hpp"
 #include "halpp/display/default_display.hpp"
 #include "halpp/display/display.hpp"
@@ -17,7 +19,6 @@
 #include "halpp/sensors/shtc3.hpp"
 #include "halpp/system/board_power.hpp"
 #include "menu.hpp"
-#include "tts.hpp"
 #include "wifi_ota.hpp"
 
 static constexpr char TAG[] = "cardie";
@@ -28,6 +29,15 @@ static constexpr uint32_t kPwrLongPressMs = 1800;   // Hold PWR ~1.8 s to hard p
 static RTC_DATA_ATTR uint32_t s_wake_count = 0;
 
 namespace {
+
+constexpr int kQuietStartMinutes = 20 * 60 + 30;  // 20:30 (8:30 PM)
+constexpr int kQuietEndMinutes = 7 * 60;          // 07:00 (7:00 AM)
+
+bool is_quiet_hours(const struct tm& rtc_time, bool rtc_valid) {
+  if (!rtc_valid) return false;
+  const int mins = rtc_time.tm_hour * 60 + rtc_time.tm_min;
+  return (mins >= kQuietStartMinutes) || (mins < kQuietEndMinutes);
+}
 
 bool check_pwr_long_press() {
   if (!halpp::BoardPower::is_pwr_button_pressed()) return false;
@@ -135,12 +145,13 @@ extern "C" void app_main(void) {
   // remaining refresh wait uses light sleep.
   if (data.temp_c.has_value()) {
     const bool bypass_quiet = (wake == halpp::WakeSource::PwrButton);
-    if (!bypass_quiet && cardie::is_quiet_hours(data.rtc_time, data.rtc_valid)) {
+    if (!bypass_quiet && is_quiet_hours(data.rtc_time, data.rtc_valid)) {
       ESP_LOGI(TAG, "Quiet hours (20:30-07:00); skipping temperature announcement");
     } else {
       char phrase[64];
       std::snprintf(phrase, sizeof(phrase), "The temperature is %.1f degrees.", *data.temp_c);
-      cardie::speak_blocking(phrase).log_error(TAG, "speak_blocking failed");
+      halpp::Es8311 speaker;
+      halpp::speak_blocking(speaker, phrase).log_error(TAG, "speak_blocking failed");
     }
   }
 

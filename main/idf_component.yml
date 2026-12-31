@@ -5,3 +5,7 @@ dependencies:
 
   stack_json:
     git: https://github.com/tapted/stack_json.git
+
+  sanotts:
+    git: https://github.com/tapted/sanoTTS.git
+    version: esp-idf
