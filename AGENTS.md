@@ -18,7 +18,7 @@ This document captures the architecture, hardware quirks, conventions, and lesso
     - Battery voltage ADC on `GPIO 4` (`ADC1_CH3`, 200 kΩ / 200 kΩ 2:1 divider).
     - Soft-power VBAT latch (`Q4` AO3401 + `T2` NPN) controlled by `GPIO 17` (`BAT_Control`, active-HIGH) and `GPIO 18` (`BAT_KEY` / `PWR` button, active-LOW).
     - Switched peripheral 3.3 V rails (`AO3401` P-ch MOSFETs, active-LOW): `GPIO 6` (`EPD3V3_EN`) and `GPIO 42` (`PA_EN`).
-  - **Audio:** `ES8311` (`0x18`, behind `PA_EN` `GPIO 42`) wired as **both** speaker DAC (feeding `NS4150B` mono amp, `PA_CTRL=GPIO 46`) **and** analog MEMS mic ADC (`MIC2` → `I2S_ASDOUT=GPIO 16`). *(Driver uplift deferred — see §7.)*
+  - **Audio:** `ES8311` (`0x18`, behind `PA_EN` `GPIO 42`) wired as **both** speaker DAC (feeding `NS4150B` mono amp, `PA_CTRL=GPIO 46`) **and** analog MEMS mic ADC (`MIC2` → `I2S_ASDOUT=GPIO 16`). Speaker playback is active (used for offline `sanoTTS` speech at 24 kHz mono); mic ADC uplift is deferred (see §7).
   - **Storage, UI & USB:** 1-bit SDMMC TF slot (`CLK=39`, `D0=40`, `CMD=41`), dual-die LED `L2` (Red = hardware-only `ETA6098 STAT` charging indicator, no GPIO; Green = `GPIO 3` active-LOW, OFF during offline wakes/deep sleep, blinks 1 Hz in `BOOT` Wi-Fi/OTA mode), `BOOT` button (`GPIO 0`), native USB Serial/JTAG (`GPIO 19/20` — no USB-UART bridge).
 - **Full Hardware Reference:** See [`deps/halpp/src/halpp/boards/waveshare_epaper_154g_v2.md`](deps/halpp/src/halpp/boards/waveshare_epaper_154g_v2.md) and [`deps/halpp/src/halpp/boards/waveshare_epaper_154g_v2.hpp`](deps/halpp/src/halpp/boards/waveshare_epaper_154g_v2.hpp).
 
@@ -27,21 +27,25 @@ This document captures the architecture, hardware quirks, conventions, and lesso
 ## 2. Repository Layout & Submodules
 
 - `CMakeLists.txt` / `CMakePresets.json`: C++26 (`gnu++26`), `SDKCONFIG` inside `build/<preset>/sdkconfig`, `default` preset (`build/default`), and local `ota` target via `deps/happy/scripts/ota_push.py`.
-- `partitions.csv`: 8 MB dual-OTA layout (`nvs` 24K, `otadata` 8K, `phy_init` 4K, `coredump` 64K, `ota_0` 2560K, `ota_1` 2560K, `storage` 2944K).
-- `sdkconfig.defaults`: 8 MB QSPI Flash, 8 MB OPI PSRAM, native USB Serial/JTAG console, tickless idle + `PM_ENABLE`, multi-server SNTP (`CONFIG_LWIP_SNTP_MAX_SERVERS=3`, `CONFIG_LWIP_DHCP_MAX_NTP_SERVERS=1`, `CONFIG_LWIP_SNTP_STARTUP_DELAY=n`), LVGL v9.6 (`CONFIG_LV_DPI_DEF=184`, Montserrat 12/14/16/20/28/36, QR code enabled).
+- `partitions.csv`: 8 MB dual-OTA layout (`nvs` 24K, `otadata` 8K, `phy_init` 4K, `coredump` 64K, `ota_0` 2560K, `ota_1` 2560K, `espeak` 512K SPIFFS for `sanoTTS` phonemizer data, `storage` 2368K).
+- `sdkconfig.defaults`: 8 MB QSPI Flash, 8 MB OPI PSRAM (`CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y`), native USB Serial/JTAG console (`CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y`), tickless idle + `PM_ENABLE`, multi-server SNTP (`CONFIG_LWIP_SNTP_MAX_SERVERS=3`, `CONFIG_LWIP_DHCP_MAX_NTP_SERVERS=1`, `CONFIG_LWIP_SNTP_STARTUP_DELAY=n`), LVGL v9.6 (`CONFIG_LV_DPI_DEF=184`, Montserrat 12/14/16/20/28/36, QR code enabled).
 - `main/`:
-  - `cardie.cpp` — `app_main()` lifecycle (VBAT latch → USB-aware immediate PM enable → wake dispatch → sensor/clock card → RTC alarm → deep sleep).
-  - `CMakeLists.txt` — globs `main/*.cpp`, `src/**/*.cpp`, and the used `deps/halpp/src/halpp/*/*.cpp` modules (requires `esp_driver_usb_serial_jtag` for USB-aware light-sleep gating). **Note:** `file(GLOB_RECURSE ...)` does not use `CONFIGURE_DEPENDS` — run `idf.py --preset default reconfigure` whenever adding or removing `.cpp` files.
+  - `cardie.cpp` — `app_main()` lifecycle (VBAT latch → `delayed_pm_enable` with 1 s USB re-enumeration window → wake dispatch → sensor/clock card + async e-Paper refresh in parallel with `sanoTTS` temperature announcement → `wait_for_commit()` → RTC alarm → deep sleep).
+  - `CMakeLists.txt` — globs `main/*.cpp`, `src/**/*.cpp`, and the used `deps/halpp/src/halpp/*/*.cpp` modules (including `audio/{i2s_master,speaker,es8311}.cpp`), requiring `sanotts`, `esp_driver_i2s`, and `esp_driver_usb_serial_jtag`. **Note:** `file(GLOB_RECURSE ...)` does not use `CONFIGURE_DEPENDS` — run `idf.py --preset default reconfigure` whenever adding or removing `.cpp` files.
   - `idf_component.yml` — `lvgl/lvgl ^9.6.*`, `espressif/mqtt ^1.0.*`, `joltwallet/littlefs ^1.21.*`, `stack_json`.
+- `components/sanotts/`: Local ESP-IDF component wrapping `deps/sanoTTS` (24 kHz mono neural TTS `en_us_e12nano` model blobs + `espeak` partition integration).
 - `src/`:
-  - `hal/board.hpp` — inherits `halpp::boards::WaveshareEpaper154gV2` (place project-specific overrides here).
+  - `hal/board.hpp` — inherits `halpp::boards::WaveshareEpaper154gV2` and configures `Audio` for `sanoTTS` (`SAMPLE_RATE = 24000`, `DEFAULT_VOLUME = 75`).
   - `card_ui.{hpp,cpp}` — 200×200 4-color `lvly` views (`render_sensor_card`, `render_status_card`, `render_qr_card`).
+  - `tts.{hpp,cpp}` — powers on `PA_EN`, runs `sanoTTS` synthesis through `halpp::Es8311`, and cuts `PA_EN` when done so the rest of the e-Paper refresh uses light sleep.
+  - `number_words.hpp` — decimal-to-words formatter and quiet-hours helper (20:30–07:00, bypassed when woken via `PWR` button).
   - `wifi_ota.{hpp,cpp}` — on-demand Wi-Fi / DPP QR provisioning / NTP→RTC sync / `happy` MQTT & OTA mode.
 - `deps/` (git submodules):
   - `deps/espbase/` — `EspResult`/`EspError`, `GpioPin`/`GpioIsr`, `HeapBuffer`, `MainLoop`, `EspTimer`, `ShutdownRegistry`, boot helpers.
   - `deps/halpp/` — C++ HAL library (see [`deps/halpp/AGENTS.md`](deps/halpp/AGENTS.md) before modifying; keep `cardie`-specific logic out of `halpp`).
   - `deps/happy/` — Home Assistant MQTT Auto-Discovery & OTA tooling.
   - `deps/lvly/` — Zero-overhead C++26 LVGL v9.6 value-handle wrapper library.
+  - `deps/sanoTTS/` — Offline neural text-to-speech engine (wrapped by `components/sanotts/`).
 
 ---
 
@@ -49,9 +53,9 @@ This document captures the architecture, hardware quirks, conventions, and lesso
 
 1. **Latch `BAT_Control` (`GPIO 17`) and enable USB-aware PM first thing in `app_main()`:**
    - Call `halpp::BoardPower::latch_vbat()` immediately at boot so battery-powered wakes stay energized after the user releases `PWR` (it also calls `gpio_hold_en(GPIO_NUM_17)` immediately so automatic light sleep cannot drop `VBAT`).
-   - Immediately follow with `delayed_pm_enable({.boot_window_ms = 0, .pin_boot = halpp::config::System::PIN_BOOT, .disable_sleep_on_gpio0_press = false, .light_sleep_enable = !usb_serial_jtag_is_connected()})`.
-     - **On battery (`!usb_connected`):** Immediate DFS + automatic light sleep (~1 mA) throughout the ~17–20 s e-Paper refresh wait (instead of ~25–35 mA active idle).
-     - **On USB (`usb_connected`):** Immediate DFS with light sleep OFF so native USB `idf.py flash monitor` stays alive without manual download mode.
+   - Immediately follow with `delayed_pm_enable({.boot_window_ms = 1000, .pin_boot = halpp::config::System::PIN_BOOT, .disable_sleep_on_gpio0_press = false, .light_sleep_enable = true})`.
+     - **On battery:** DFS + automatic light sleep (~1 mA) engages after the 1 s window throughout the ~17–20 s e-Paper refresh wait (instead of ~25–35 mA active idle).
+     - **On USB:** `CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y` holds `ESP_PM_NO_LIGHT_SLEEP` whenever a USB host is sending SOFs, and the 1 s boot window ensures Windows finishes USB re-enumeration after deep-sleep wake so `idf.py flash monitor` stays alive without manual download mode.
 2. **Light-Sleep GPIO Hold Rule (`sleep_gpio` isolates unheld GPIOs!):**
    - ESP-IDF's automatic light sleep isolates all unheld GPIOs (`sleep_gpio`). Any pin that must retain its driven level across light sleep **must** be explicitly held with `gpio_hold_en()` while active and released with `gpio_hold_dis()` when turned off:
      - `BoardPower::latch_vbat()` holds `BAT_Control` (`GPIO 17`) HIGH.
@@ -82,7 +86,9 @@ This document captures the architecture, hardware quirks, conventions, and lesso
   - Physical refreshes run on a dedicated low-priority FreeRTOS worker task (`epd_commit`, 4096 B stack, priority 2) using triple 10 KB buffers: `staging_fb_` + `pending_fb_` (PSRAM/default heap) and `tx_fb_` (10 KB internal DMA SRAM).
   - **`refresh_async()` / `commit_async()`** snapshot `staging_fb_` → `pending_fb_` and signal the worker without blocking `main_loop` or holding `Display::Guard`; rapid UI updates coalesce automatically into the latest pending frame.
   - **`refresh_now()` / `commit()`** remain synchronous (submit + `wait_for_commit()`). Always call `wait_for_commit()` (also done in `Jd79660::reset()` and `sleep_from_wifi_mode()`) before entering deep sleep so `EPD3V3_EN` is never cut mid-waveform.
-  - **Deep-sleep hash skip:** `s_rtc_committed_hash` and `s_rtc_has_committed` live in `RTC_DATA_ATTR` (`jd79660.cpp`), persisting across deep sleep (auto-zeroed on cold boot/flash) so wakes with identical pixels skip the physical e-Paper flash completely.
+  - **Deep-sleep hash skip:** `s_rtc_committed_hash` and `s_rtc_has_committed` live in `RTC_DATA_ATTR` (`jd79660.cpp`), persisting across deep sleep (auto-zeroed on cold boot/flash) so wakes with identical pixels (and identical mirror/border config) skip the physical e-Paper flash completely.
+  - **Hardware mirroring & border color:** `Jd79660::mirror(mirror_x, mirror_y)` (initialized from `config::Display::{MIRROR_X, MIRROR_Y}`) programs `R00H (PSR)` bits `SHL`/`UD`; `Jd79660::set_border(EpdBorder)` programs `R50H (CDI)` (`Black`/`White`/`Yellow`/`Red`/`Floating`). Both are folded into the commit hash so changing them always triggers a refresh.
+  - **Built-in EPD temp sensor & pinout:** `JD79660AA` automatically reads its internal temperature sensor on reset (`PSR` `TS_AUTO=1`, `TSE=0`) to pick the MTP waveform; `TSCL`/`TSDA` on `J10` are NC, `BS` is tied to GND (4-wire SPI), and `SDI` is write-only (no MISO).
   - **Full power-gated refresh cycle:** `EPD3V3_EN` ON (held LOW) → SPI init → HW reset (`EPD_RST` held HIGH) → `JD79660AA` init (`Standard` ~20.6 s or `Fast` ~17.5 s) → 10 KB SPI DMA (`0x10`) → `DRF` (`0x12 0x00`) with **500 ms tickless `wait_busy()` slices** + `BUSY_N` edge IRQ (keeps automatic light sleep asleep ~99.99% of the refresh without level-ISR storms) → `POF` (`0x02 0x00`) → `DSLP` (`0x07 0xA5`) → pin isolation & hold release → `EPD3V3_EN` OFF.
   - **4-color e-Paper physics:** The flashing/color-cycling during refresh is electrophoretic 4-pigment sorting, not calibration. `JD79660AA` has a single 2-bpp RAM plane and no public MCU-writable LUTs, so sub-second partial refresh is not supported on this panel.
 - **`lvly` v9.6 API reminders:**
@@ -145,12 +151,10 @@ This document captures the architecture, hardware quirks, conventions, and lesso
 
 ## 7. Current Status & Deferred Roadmap
 
-- **Current state:** **Hardware bring-up verified on the V2 board** — 8 MB OPI PSRAM (80 MHz), I²C, `PCF85063ATL` RTC, `SHTC3` (`ID=0x0887`), `Battery` (`4.06 V / 83%`), `JD79660AA` 4-color e-Paper (`~20.6 s` Standard / `~17.5 s` Fast, async coalescing worker), DPP QR Wi-Fi provisioning + STA connection, HTTP NetworkLogger, and deep sleep all verified on hardware. Latest build (with multi-server SNTP fallback and USB-aware immediate light sleep) compiles cleanly (`0x148580` bytes, 49% free in `ota_0`, zero warnings). Both `cardie` and `deps/halpp` changes remain uncommitted.
+- **Current state:** Hardware bring-up verified on the V2 board — 8 MB OPI PSRAM (80 MHz), I²C, `PCF85063ATL` RTC, `SHTC3` (`ID=0x0887`), `Battery`, `JD79660AA` 4-color e-Paper (`~20.6 s` Standard / `~17.5 s` Fast, async coalescing worker, `RTC_DATA_ATTR` hash skip, hardware `mirror()` & `set_border()`), offline `sanoTTS` speech over `ES8311` + `NS4150B` (running in parallel with e-Paper refresh, skipping 20:30–07:00 quiet hours unless woken via `PWR`), DPP QR Wi-Fi provisioning + multi-server SNTP, HTTP NetworkLogger, USB-aware automatic light sleep, and deep sleep.
 - **Immediate next steps:**
-  1. Flash latest build and verify battery-only automatic light sleep during e-Paper refresh (ensuring `EPD3V3_EN`/`BAT_Control`/`EPD_RST` holds keep the refresh intact), `RTC_DATA_ATTR` hash skip on unchanged wakes, and multi-server SNTP fallback (`"NTP Synced"`).
-  2. Commit and push `deps/halpp` changes, then commit the initial `cardie` repository.
-  3. Register Home Assistant MQTT sensor entities (temperature, humidity, battery) on `cardie_device` if periodic/on-demand telemetry is desired.
+  1. Register Home Assistant MQTT sensor entities (temperature, humidity, battery) on `cardie_device` if periodic/on-demand telemetry is desired.
 - **Deferred future modules:**
-  - `halpp::Es8311` microphone ADC uplift + `PA_EN` (`GPIO 42`) audio rail gating.
+  - `halpp::Es8311` microphone ADC uplift (`MIC2` → `I2S_ASDOUT=GPIO 16`; speaker DAC + `PA_EN` gating already work).
   - `halpp` 1-bit SDMMC `SdCard` driver (`GPIO 39/40/41`).
   - Optional `sdlmain/` desktop emulator & Storybook for rapid 4-color e-Paper UI iteration.

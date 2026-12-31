@@ -16,6 +16,7 @@
 #include "halpp/rtc/pcf85063.hpp"
 #include "halpp/sensors/shtc3.hpp"
 #include "halpp/system/board_power.hpp"
+#include "number_words.hpp"
 #include "tts.hpp"
 #include "wifi_ota.hpp"
 
@@ -136,8 +137,11 @@ extern "C" void app_main(void) {
     if (!bypass_quiet && cardie::is_quiet_hours(data.rtc_time, data.rtc_valid)) {
       ESP_LOGI(TAG, "Quiet hours (20:30-07:00); skipping temperature announcement");
     } else {
-      char phrase[64];
-      std::snprintf(phrase, sizeof(phrase), "The temperature is %.1f degrees.", *data.temp_c);
+      const std::string temp_words = cardie::decimal_to_words(*data.temp_c);
+      const bool singular = (temp_words == "one" || temp_words == "minus one");
+      char phrase[96];
+      std::snprintf(phrase, sizeof(phrase), "The temperature is %s %s.", temp_words.c_str(),
+                    singular ? "degree" : "degrees");
       cardie::speak_blocking(phrase).log_error(TAG, "speak_blocking failed");
     }
   }
