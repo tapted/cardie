@@ -50,6 +50,8 @@ idf_component_register(
         esp_netif
         esp_wifi
         wpa_supplicant
+    LDFRAGMENTS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/sanotts.lf"
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -W -Wextra -Wunused -fno-use-cxa-atexit)
