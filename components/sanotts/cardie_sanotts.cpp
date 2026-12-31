@@ -408,7 +408,10 @@ void synth_worker(void* arg) {
   snt_port_esp32s3_stop_worker();
   heap_caps_free(arena);
 
-  if (rc != 0) {
+  if (rc == 1) {
+    ESP_LOGD(TAG, "snt_nano_synthesize aborted by sink");
+    job->result = ESP_ERR_NOT_FINISHED;
+  } else if (rc != 0) {
     ESP_LOGE(TAG, "snt_nano_synthesize failed (rc=%d, tokens=%u, arena=%u B %s)", rc,
              static_cast<unsigned>(ids.size()), static_cast<unsigned>(arena_size),
              arena_internal ? "SRAM" : "PSRAM");

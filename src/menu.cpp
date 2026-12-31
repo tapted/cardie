@@ -23,17 +23,18 @@ static constexpr char TAG[] = "cardie::menu";
 namespace cardie {
 namespace {
 
-constexpr uint32_t kPollMs = 25;
+constexpr uint32_t kPollMs = 20;
 constexpr uint32_t kDebounceMs = 30;
 constexpr uint32_t kLongPressMs = 650;
+constexpr uint32_t kRefreshDelayMs = 500;   // Wait after last button tap before e-Paper refresh
 constexpr uint32_t kIdleTimeoutMs = 60000;  // 60 s inactivity -> exit menu & sleep
 
 struct MenuContext {
   lvly::EpdMenu* menu = nullptr;
+  cardie::SpeechHandle* speech = nullptr;
   bool exited = false;
   bool needs_redraw = false;
   bool force_redraw = false;
-  const char* speak_next = nullptr;
 };
 
 void wait_for_boot_release() {
@@ -83,9 +84,10 @@ void on_wifi_ota(void* /*ctx*/) {
   cardie::run_wifi_ota_mode();
 }
 
-void on_voice_memo(void* /*ctx*/) {
+void on_voice_memo(void* ctx) {
+  auto* state = static_cast<MenuContext*>(ctx);
   ESP_LOGI(TAG, "Voice memo selected (stub)");
-  cardie::speak_blocking("Voice memo coming soon.").log_error(TAG, "speak memo");
+  cardie::speak_async(*state->speech, "Voice memo coming soon.").log_error(TAG, "speak memo");
 }
 
 void on_bench_fast_dyn(void* /*ctx*/) {
@@ -132,7 +134,9 @@ void run_menu_mode() {
 
   MenuContext state{};
   lvly::EpdMenu menu;
+  cardie::SpeechHandle speech;
   state.menu = &menu;
+  state.speech = &speech;
 
   const std::array<lvly::EpdMenuItem, 4> display_test_items = {{
       {.label = "Fast Dynamic", .on_activate = &on_bench_fast_dyn, .ctx = &state},
@@ -171,22 +175,41 @@ void run_menu_mode() {
 
   auto& epd = halpp::default_display();
   epd.set_refresh_mode(halpp::EpdRefreshMode::Fast);
-  epd.refresh_async(halpp::EpdRefreshMode::Fast).log_error(TAG, "initial menu refresh_async");
+
+  bool pending_refresh = false;
+  halpp::EpdRefreshMode pending_refresh_mode = halpp::EpdRefreshMode::Fast;
+  bool pending_refresh_force = false;
+  int64_t refresh_due_us = 0;
+
+  auto schedule_refresh = [&](halpp::EpdRefreshMode mode, bool force = false) {
+    pending_refresh = true;
+    pending_refresh_mode = mode;
+    pending_refresh_force = pending_refresh_force || force;
+    refresh_due_us = esp_timer_get_time() + static_cast<int64_t>(kRefreshDelayMs) * 1000LL;
+  };
 
   // Wait for the wake BOOT press to be released before reading menu input.
   wait_for_boot_release();
-  cardie::speak_blocking("Menu. Exit.").log_error(TAG, "speak initial menu");
+  cardie::speak_async(speech, "Menu. Exit.").log_error(TAG, "speak initial menu");
+  schedule_refresh(halpp::EpdRefreshMode::Fast);
 
   int64_t last_activity_us = esp_timer_get_time();
 
   while (!state.exited) {
-    if ((esp_timer_get_time() - last_activity_us) >=
-        static_cast<int64_t>(kIdleTimeoutMs) * 1000LL) {
+    const int64_t now_us = esp_timer_get_time();
+    if ((now_us - last_activity_us) >= static_cast<int64_t>(kIdleTimeoutMs) * 1000LL) {
       ESP_LOGI(TAG, "Menu idle timeout; exiting");
       break;
     }
 
     if (!halpp::BoardPower::is_boot_button_pressed()) {
+      if (pending_refresh && now_us >= refresh_due_us) {
+        pending_refresh = false;
+        const bool force = pending_refresh_force;
+        pending_refresh_force = false;
+        epd.refresh_async(pending_refresh_mode, force)
+            .log_error(TAG, "debounced menu refresh_async");
+      }
       vTaskDelay(pdMS_TO_TICKS(kPollMs) + 1);
       continue;
     }
@@ -195,10 +218,15 @@ void run_menu_mode() {
     halpp::BoardPower::set_status_led(true);
     const int64_t press_start_us = esp_timer_get_time();
     bool long_triggered = false;
+    bool cancelled_speech = false;
 
     while (halpp::BoardPower::is_boot_button_pressed()) {
       const uint32_t held_ms =
           static_cast<uint32_t>((esp_timer_get_time() - press_start_us) / 1000LL);
+      if (!cancelled_speech && held_ms >= kDebounceMs) {
+        speech.cancel();
+        cancelled_speech = true;
+      }
       if (held_ms >= kLongPressMs) {
         long_triggered = true;
         // Brief LED off-pulse signals long-press accepted so the user can release.
@@ -214,6 +242,8 @@ void run_menu_mode() {
 
     if (long_triggered) {
       wait_for_boot_release();
+      // Ensure audio rail is free before invoking blocking actions (Wi-Fi, benchmarks, power off).
+      speech.cancel_and_wait();
       last_activity_us = esp_timer_get_time();
 
       lvly::EpdMenuActionResult res = lvly::EpdMenuActionResult::None;
@@ -228,15 +258,17 @@ void run_menu_mode() {
 
       if (res == lvly::EpdMenuActionResult::EnteredSubmenu ||
           res == lvly::EpdMenuActionResult::NavigatedBack) {
-        epd.refresh_async(halpp::EpdRefreshMode::Fast).log_error(TAG, "submenu refresh_async");
         char phrase[64];
         std::snprintf(phrase, sizeof(phrase), "%s. %s.", new_title, new_label);
-        cardie::speak_blocking(phrase).log_error(TAG, "speak submenu");
+        cardie::speak_async(speech, phrase).log_error(TAG, "speak submenu");
+        schedule_refresh(halpp::EpdRefreshMode::Fast);
       } else if (state.needs_redraw) {
-        epd.refresh_async(epd.refresh_mode(), state.force_redraw)
-            .log_error(TAG, "action refresh_async");
+        schedule_refresh(epd.refresh_mode(), state.force_redraw);
         state.needs_redraw = false;
         state.force_redraw = false;
+      } else if (pending_refresh && !state.exited) {
+        // Preserve any pending selection highlight refresh from a tap right before long-press.
+        refresh_due_us = esp_timer_get_time() + static_cast<int64_t>(kRefreshDelayMs) * 1000LL;
       }
     } else if (held_ms >= kDebounceMs) {
       last_activity_us = esp_timer_get_time();
@@ -246,14 +278,16 @@ void run_menu_mode() {
         selected_label = menu.next();
       }
       ESP_LOGI(TAG, "Menu selection -> %s", selected_label);
-      // Coalesced async redraw + immediate spoken feedback so rapid taps stay snappy.
-      epd.refresh_async(halpp::EpdRefreshMode::Fast).log_error(TAG, "menu next refresh_async");
-      cardie::speak_blocking(selected_label).log_error(TAG, "speak menu item");
+      // Interruptible spoken feedback now; defer e-Paper refresh until taps settle.
+      cardie::speak_async(speech, selected_label).log_error(TAG, "speak menu item");
+      schedule_refresh(halpp::EpdRefreshMode::Fast);
     }
   }
 
-  // Restore standard display settings before returning to the Sensor & Clock Card.
+  // Stop any in-flight announcement and restore standard display settings before returning to
+  // the Sensor & Clock Card.
   halpp::BoardPower::set_status_led(false);
+  speech.cancel_and_wait();
   epd.wait_for_commit();
   epd.set_pll_rate(halpp::EpdPllRate::Dynamic);
   epd.clear_partial_window();
