@@ -147,6 +147,7 @@ This document captures the architecture, hardware quirks, conventions, and lesso
 - **`EspTimer` (`espbase/esp_timer.hpp`):** Uses compile-time function pointers `create<&fn>("name")` and `start_periodic(period_ms)` takes **milliseconds**, not microseconds.
 - **`EspResult<T>` is `[[nodiscard]]`:** Even `.log_error(...)` returns `EspResult<T>` when `T != void` — check the result or call `.strip().log_error(...)`.
 - **`-Werror=format-truncation`:** Size `snprintf` buffers generously for integer `struct tm` fields (e.g., `char date_buf[40]`).
+- **Avoid mutable globals / static-storage-duration buffers:** Mutable file-scope globals permanently consume internal SRAM (DRAM/IRAM) even on offline sensor wakes when interactive UI/menu code never runs. Keep descriptor tables (`lvly::EpdMenuItem` arrays, etc.) `static constexpr` in flash (`.rodata`), hold transient session state in stack-allocated structs (e.g. `MenuContext` passed via `EpdMenu::set_root()`'s shared `ctx` pointer), and use `EpdMenuItem::format_label` + `tag` + `EpdMenu::refresh_labels()` instead of global `char[]` label buffers.
 
 ---
 

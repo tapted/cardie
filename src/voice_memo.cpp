@@ -42,6 +42,7 @@
 #include "impl/ogg_muxer.h"
 #include "lvly/composite/epd_menu.h"
 #include "lvly/screen.h"
+#include "settings/settings.hpp"
 
 static constexpr char TAG[] = "cardie::memo";
 
@@ -62,7 +63,6 @@ constexpr size_t kMaxOggBytes = 512 * 1024;
 // Prebuilt libopus inside esp_audio_codec uses stack alloca; give the GMF task generous headroom.
 constexpr int kGmfTaskStackBytes = 40 * 1024;
 constexpr int kGmfTaskPrio = 5;
-constexpr uint8_t kPlaybackVolumePct = 85;
 constexpr uint32_t kAudioRailSettleMs = 15;
 
 // Menu fits cleanly on 200x200 e-Paper: Back + Record New + up to 4 stored memos (6 rows @ 22 px).
@@ -537,7 +537,7 @@ EspResult<> play_voice_memo(const VoiceMemo& memo) {
     halpp::BoardPower::set_audio_power(false);
     return err.log(TAG, "Es8311 start_tx failed");
   }
-  speaker.set_hardware_volume(kPlaybackVolumePct).log_error(TAG, "set_hardware_volume");
+  speaker.set_hardware_volume(settings::load_volume()).log_error(TAG, "set_hardware_volume");
 
   esp_gmf_pool_handle_t pool = nullptr;
   esp_gmf_pipeline_handle_t pipe = nullptr;
@@ -738,12 +738,14 @@ void on_play_memo(void* ctx) {
 }
 
 bool execute_record_action(halpp::SpeechHandle& speech) {
-  speech.speak_blocking("Recording. Press button to stop.").log_error(TAG, "speak record prompt");
+  const uint8_t volume_pct = settings::load_volume();
+  speech.speak_blocking("Recording. Press button to stop.", volume_pct)
+      .log_error(TAG, "speak record prompt");
   speech.release_audio();
 
   auto res = record_voice_memo();
   if (!res) {
-    speech.speak_blocking("Recording failed.").log_error(TAG, "speak record fail");
+    speech.speak_blocking("Recording failed.", volume_pct).log_error(TAG, "speak record fail");
     return false;
   }
 
@@ -772,7 +774,7 @@ bool execute_record_action(halpp::SpeechHandle& speech) {
     std::snprintf(confirm, sizeof(confirm), "Saved. %lu seconds.",
                   static_cast<unsigned long>(secs));
   }
-  speech.speak_blocking(confirm).log_error(TAG, "speak saved");
+  speech.speak_blocking(confirm, volume_pct).log_error(TAG, "speak saved");
   return true;
 }
 
@@ -781,13 +783,16 @@ void execute_play_action(halpp::SpeechHandle& speech, size_t memo_index) {
   speech.release_audio();
   if (EspError err = play_voice_memo(g_memos[memo_index])) {
     err.log(TAG, "play_voice_memo failed");
-    speech.speak_blocking("Playback failed.").log_error(TAG, "speak play fail");
+    speech.speak_blocking("Playback failed.", settings::load_volume())
+        .log_error(TAG, "speak play fail");
   }
 }
 
 }  // namespace
 
-size_t voice_memo_count() { return g_memos.size(); }
+size_t voice_memo_count() {
+  return g_memos.size();
+}
 
 void run_voice_memo_mode(halpp::SpeechHandle& speech) {
   ESP_LOGI(TAG, "Entering Voice Memo submenu (%zu stored memos in PSRAM)", g_memos.size());
@@ -853,7 +858,9 @@ void run_voice_memo_mode(halpp::SpeechHandle& speech) {
     refresh_due_us = esp_timer_get_time() + static_cast<int64_t>(kRefreshDelayMs) * 1000LL;
   };
 
-  halpp::speak_async(speech, "Voice memo. Record new.").log_error(TAG, "speak memo entry");
+  const uint8_t volume_pct = settings::load_volume();
+  halpp::speak_async(speech, "Voice memo. Record new.", volume_pct)
+      .log_error(TAG, "speak memo entry");
   schedule_refresh();
 
   int64_t last_activity_us = esp_timer_get_time();
@@ -933,7 +940,7 @@ void run_voice_memo_mode(halpp::SpeechHandle& speech) {
         selected_label = menu.next();
       }
       ESP_LOGI(TAG, "Voice memo selection -> %s", selected_label);
-      halpp::speak_async(speech, selected_label).log_error(TAG, "speak memo item");
+      halpp::speak_async(speech, selected_label, volume_pct).log_error(TAG, "speak memo item");
       schedule_refresh();
     }
   }

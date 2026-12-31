@@ -9,6 +9,7 @@
 
 #include "card_ui.hpp"
 #include "espbase/boot/delayed_pm_enable.hpp"
+#include "espbase/nvs_store.hpp"
 #include "halpp/audio/es8311.hpp"
 #include "halpp/audio/tts.hpp"
 #include "halpp/battery/battery.hpp"
@@ -19,6 +20,7 @@
 #include "halpp/sensors/shtc3.hpp"
 #include "halpp/system/board_power.hpp"
 #include "menu.hpp"
+#include "settings/settings.hpp"
 #include "wifi_ota.hpp"
 
 static constexpr char TAG[] = "cardie";
@@ -73,7 +75,8 @@ extern "C" void app_main(void) {
   ESP_LOGI(TAG, "Cardie boot #%lu (wake=%s, usb=%s)", static_cast<unsigned long>(s_wake_count),
            halpp::wake_source_name(wake), usb_serial_jtag_is_connected() ? "yes" : "no");
 
-  // 2. Initialize low-power peripherals (I2C, RTC, SHTC3, Battery ADC, e-Paper + LVGL).
+  // 2. Initialize NVS and low-power peripherals (I2C, RTC, SHTC3, Battery ADC, e-Paper + LVGL).
+  NvsStore::init_flash().log_error(TAG, "NvsStore::init_flash failed");
   (void)I2CMaster::instance();
   if (EspError err = halpp::Pcf85063A::init_default()) {
     err.log(TAG, "PCF85063A init failed");
@@ -140,18 +143,33 @@ extern "C" void app_main(void) {
   halpp::default_display().set_refresh_mode(halpp::EpdRefreshMode::Standard);
   halpp::default_display().refresh_async().log_error(TAG, "refresh_async failed");
 
-  // Speak the temperature in parallel with the ~20 s e-Paper refresh (skipping quiet hours
-  // 20:30-07:00 unless explicitly woken by the PWR button), then power down the audio rail so the
-  // remaining refresh wait uses light sleep.
+  // Speak the temperature in parallel with the ~20 s e-Paper refresh according to the persisted
+  // TTS mode and volume settings, then power down the audio rail so the remaining refresh wait
+  // uses light sleep.
   if (data.temp_c.has_value()) {
-    const bool bypass_quiet = (wake == halpp::WakeSource::PwrButton);
-    if (!bypass_quiet && is_quiet_hours(data.rtc_time, data.rtc_valid)) {
-      ESP_LOGI(TAG, "Quiet hours (20:30-07:00); skipping temperature announcement");
+    const auto tts_mode = cardie::settings::load_tts_mode();
+    const uint8_t volume_pct = cardie::settings::load_volume();
+    bool should_speak = false;
+    switch (tts_mode) {
+      case cardie::settings::TtsMode::Always:
+        should_speak = true;
+        break;
+      case cardie::settings::TtsMode::Daytime:
+        should_speak = (wake == halpp::WakeSource::PwrButton) ||
+                       !is_quiet_hours(data.rtc_time, data.rtc_valid);
+        break;
+      case cardie::settings::TtsMode::Never:
+        should_speak = false;
+        break;
+    }
+
+    if (!should_speak) {
+      ESP_LOGI(TAG, "TTS skipped (mode=%s)", cardie::settings::tts_mode_name(tts_mode));
     } else {
       char phrase[64];
       std::snprintf(phrase, sizeof(phrase), "The temperature is %.1f degrees.", *data.temp_c);
       halpp::Es8311 speaker;
-      halpp::speak_blocking(speaker, phrase).log_error(TAG, "speak_blocking failed");
+      halpp::speak_blocking(speaker, phrase, volume_pct).log_error(TAG, "speak_blocking failed");
     }
   }
 
