@@ -7,16 +7,20 @@
 #include <esp_dpp.h>
 #include <esp_log.h>
 #include <esp_netif.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
+#include <esp_timer.h>
+#include <memory>
 #include <mqtt_client.h>
+#include <optional>
 #include <string>
 
 #include "card_ui.hpp"
 #include "espbase/boot/network_logger.hpp"
 #include "espbase/main_loop.hpp"
+#include "espbase/main_loop_task.hpp"
 #include "espbase/nvs_store.hpp"
+#include "halpp/config.hpp"
 #include "halpp/display/default_display.hpp"
+#include "halpp/gpio/debounced_input.hpp"
 #include "halpp/network/net_stack.hpp"
 #include "halpp/network/ntp_client.hpp"
 #include "halpp/network/wifi.hpp"
@@ -61,8 +65,8 @@ namespace cardie {
 namespace {
 
 constexpr uint32_t kWifiIdleTimeoutMs = 180000;  // 3 minutes before returning to menu
-constexpr uint32_t kPollMs = 50;
 constexpr uint32_t kLedToggleMs = 500;
+constexpr uint32_t kDebounceMs = 30;
 
 enum class UiPhase : uint8_t {
   Connecting = 0,
@@ -72,177 +76,59 @@ enum class UiPhase : uint8_t {
   Error,
 };
 
-halpp::NetStack g_net_stack;
-halpp::NtpClient g_ntp;
-halpp::WifiSta g_wifi;
-
-bool g_stack_started = false;
-bool g_main_loop_started = false;
-bool g_logger_initialized = false;
-bool g_http_logger_started = false;
+// Lazily allocated on first Wi-Fi use so normal offline wakes pay zero RAM for network objects.
+struct WifiServices {
+  halpp::NetStack net_stack;
+  halpp::NtpClient ntp;
+  halpp::WifiSta wifi;
+  bool http_logger_started = false;
 #ifdef CARDIE_MQTT_URI
-bool g_mqtt_started = false;
+  bool mqtt_started = false;
 #endif
+  portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+  std::atomic<bool> connected{false};
+  UiPhase phase = UiPhase::Connecting;
+  char ip_str[IP4ADDR_STRLEN_MAX] = {};
+  std::string qr_payload;
+  struct tm synced_tm{};
+};
 
-portMUX_TYPE g_state_mux = portMUX_INITIALIZER_UNLOCKED;
-std::atomic<bool> g_connected{false};
-std::atomic<bool> g_ui_dirty{false};
-UiPhase g_ui_phase = UiPhase::Connecting;
-char g_ip_str[IP4ADDR_STRLEN_MAX] = {};
-std::string g_qr_payload;
-struct tm g_synced_tm{};
+std::unique_ptr<WifiServices> g_services;
 
-void ensure_main_loop_task() {
-  if (g_main_loop_started) return;
-  BaseType_t res =
-      xTaskCreate([](void*) { main_loop.run_forever(); }, "main_loop", 6144, nullptr, 4, nullptr);
-  if (res == pdPASS) {
-    g_main_loop_started = true;
-  } else {
-    ESP_LOGE(TAG, "Failed to start main_loop task");
-  }
-}
+// Transient overlay active only while the Wi-Fi status / QR screen is shown.
+struct WifiOverlay {
+  MainLoopTask<WifiOverlay> task;
+  std::optional<halpp::gpio::DebouncedInput> boot_btn;
+  void (*on_done)(void*) = nullptr;
+  void* on_done_ctx = nullptr;
+  int64_t idle_deadline_us = 0;
+  bool led_state = true;
+  bool boot_released = false;
+  bool exit_on_release = false;
+  bool stopping = false;
+};
 
-void on_ntp_synced(struct timeval* tv, void* /*ctx*/) {
-  if (!tv) return;
-
-  time_t now = 0;
-  struct tm local_tm{};
-  time(&now);
-  localtime_r(&now, &local_tm);
-
-  if (halpp::Pcf85063A::has_default_instance()) {
-    if (EspError err = halpp::Pcf85063A::default_instance().set_datetime(&local_tm)) {
-      err.log(TAG, "Failed to write NTP time to PCF85063A");
-    } else {
-      ESP_LOGI(TAG, "Synced PCF85063A RTC: %04d-%02d-%02d %02d:%02d:%02d", local_tm.tm_year + 1900,
-               local_tm.tm_mon + 1, local_tm.tm_mday, local_tm.tm_hour, local_tm.tm_min,
-               local_tm.tm_sec);
-    }
-  }
-
-  portENTER_CRITICAL(&g_state_mux);
-  g_synced_tm = local_tm;
-  g_ui_phase = UiPhase::NtpSynced;
-  portEXIT_CRITICAL(&g_state_mux);
-  g_ui_dirty.store(true, std::memory_order_release);
-}
-
-void ensure_network_stack() {
-  if (g_stack_started) return;
-
-  NvsStore::init_flash().log_error(TAG, "NvsStore::init_flash");
-  setenv("TZ", TIMEZONE, 1);
-  tzset();
-
-  if (!g_logger_initialized) {
-    initialize_network_logger(4096, false);
-    g_logger_initialized = true;
-  }
-  esp_log_level_set("wifi", ESP_LOG_WARN);
-  esp_log_level_set("wifi_init", ESP_LOG_WARN);
-
-  ensure_main_loop_task();
-
-  if (EspError err = g_net_stack.start()) {
-    err.log(TAG, "NetStack::start failed");
-  }
-  if (EspError err = g_ntp.init({
-          .server = "pool.ntp.org",
-          .on_sync = &on_ntp_synced,
-      })) {
-    err.log(TAG, "NtpClient::init failed");
-  }
-
-  g_stack_started = true;
-}
-
-void on_wifi_ready(EspResult<std::string> qrcode, void* /*ctx*/) {
-  if (!qrcode) {
-    qrcode.strip().log_error(TAG, "Wi-Fi init / DPP provisioning failed");
-    portENTER_CRITICAL(&g_state_mux);
-    g_ui_phase = UiPhase::Error;
-    portEXIT_CRITICAL(&g_state_mux);
-    g_ui_dirty.store(true, std::memory_order_release);
-    return;
-  }
-
-  if (qrcode->empty()) {
-    ESP_LOGI(TAG, "Wi-Fi credentials available; connecting to AP");
-    return;
-  }
-
-  ESP_LOGI(TAG, "DPP provisioning QR code ready");
-  portENTER_CRITICAL(&g_state_mux);
-  g_qr_payload = *qrcode;
-  g_ui_phase = UiPhase::ProvisioningQr;
-  portEXIT_CRITICAL(&g_state_mux);
-  g_ui_dirty.store(true, std::memory_order_release);
-}
-
-void on_wifi_got_ip(const esp_netif_ip_info_t& ip_info, void* /*ctx*/) {
-  char ip_buf[IP4ADDR_STRLEN_MAX] = {};
-  esp_ip4addr_ntoa(&ip_info.ip, ip_buf, sizeof(ip_buf));
-
-  portENTER_CRITICAL(&g_state_mux);
-  std::strncpy(g_ip_str, ip_buf, sizeof(g_ip_str) - 1);
-  g_ip_str[sizeof(g_ip_str) - 1] = '\0';
-  g_ui_phase = UiPhase::Ready;
-  portEXIT_CRITICAL(&g_state_mux);
-  g_connected.store(true, std::memory_order_release);
-  g_ui_dirty.store(true, std::memory_order_release);
-
-  g_ntp.start();
-
-  if (!g_http_logger_started) {
-    if (auto server = install_network_logger_routes(nullptr); !server) {
-      server.strip().log_error(TAG, "Failed to start network logger HTTP");
-    } else {
-      g_http_logger_started = true;
-    }
-  }
-
-#ifdef CARDIE_MQTT_URI
-  if (!g_mqtt_started) {
-    esp_mqtt_client_config_t mqtt_cfg = {};
-    mqtt_cfg.broker.address.uri = CARDIE_MQTT_URI;
-    mqtt_cfg.outbox.limit = 8192;
-#ifdef CARDIE_MQTT_USER
-    mqtt_cfg.credentials.username = CARDIE_MQTT_USER;
-#endif
-#ifdef CARDIE_MQTT_PASS
-    mqtt_cfg.credentials.authentication.password = CARDIE_MQTT_PASS;
-#endif
-    if (cardie_device.begin(mqtt_cfg).log_error(TAG, "Failed to start HAPPY MQTT client")) {
-      g_mqtt_started = true;
-    }
-  }
-#else
-  ESP_LOGI(TAG, "No src/network/mqtt_config.h defined; running Wi-Fi + NTP + HTTP log mode");
-#endif
-}
-
-void on_wifi_disconnected(void* /*ctx*/) {
-  g_connected.store(false, std::memory_order_release);
-  portENTER_CRITICAL(&g_state_mux);
-  g_ip_str[0] = '\0';
-  portEXIT_CRITICAL(&g_state_mux);
-}
+std::unique_ptr<WifiOverlay> g_overlay;
 
 void render_current_ui() {
+  if (!g_services || !g_overlay || g_overlay->stopping) return;
+
   UiPhase phase;
   char ip_buf[IP4ADDR_STRLEN_MAX] = {};
   std::string qr;
   struct tm synced_tm{};
 
-  portENTER_CRITICAL(&g_state_mux);
-  phase = g_ui_phase;
-  std::strncpy(ip_buf, g_ip_str, sizeof(ip_buf) - 1);
+  portENTER_CRITICAL(&g_services->mux);
+  phase = g_services->phase;
+  std::strncpy(ip_buf, g_services->ip_str, sizeof(ip_buf) - 1);
   if (phase == UiPhase::ProvisioningQr) {
-    qr = g_qr_payload;
+    qr = g_services->qr_payload;
   }
-  synced_tm = g_synced_tm;
-  portEXIT_CRITICAL(&g_state_mux);
+  synced_tm = g_services->synced_tm;
+  portEXIT_CRITICAL(&g_services->mux);
+
+  g_overlay->idle_deadline_us =
+      esp_timer_get_time() + static_cast<int64_t>(kWifiIdleTimeoutMs) * 1000LL;
 
   switch (phase) {
     case UiPhase::Connecting:
@@ -262,9 +148,10 @@ void render_current_ui() {
     }
     case UiPhase::NtpSynced: {
       char msg[120];
-      std::snprintf(
-          msg, sizeof(msg), "IP: %s\nRTC: %02d:%02d:%02d\n\nReady for OTA.\nPress BOOT to return.",
-          ip_buf[0] ? ip_buf : "-", synced_tm.tm_hour, synced_tm.tm_min, synced_tm.tm_sec);
+      std::snprintf(msg, sizeof(msg),
+                    "IP: %s\nRTC: %02d:%02d:%02d\n\nReady for OTA.\nPress BOOT to return.",
+                    ip_buf[0] ? ip_buf : "-", synced_tm.tm_hour, synced_tm.tm_min,
+                    synced_tm.tm_sec);
       render_status_card("NTP Synced", msg, 0xFFE600);
       break;
     }
@@ -279,59 +166,258 @@ void render_current_ui() {
       .log_error(TAG, "refresh_async failed");
 }
 
-void wait_for_boot_release() {
-  while (halpp::BoardPower::is_boot_button_pressed()) {
-    vTaskDelay(pdMS_TO_TICKS(20) + 1);
+void render_ui_on_main_loop(void*) { render_current_ui(); }
+
+void on_ntp_synced(struct timeval* tv, void* /*ctx*/) {
+  if (!tv || !g_services) return;
+
+  time_t now = 0;
+  struct tm local_tm{};
+  time(&now);
+  localtime_r(&now, &local_tm);
+
+  if (halpp::Pcf85063A::has_default_instance()) {
+    if (EspError err = halpp::Pcf85063A::default_instance().set_datetime(&local_tm)) {
+      err.log(TAG, "Failed to write NTP time to PCF85063A");
+    } else {
+      ESP_LOGI(TAG, "Synced PCF85063A RTC: %04d-%02d-%02d %02d:%02d:%02d", local_tm.tm_year + 1900,
+               local_tm.tm_mon + 1, local_tm.tm_mday, local_tm.tm_hour, local_tm.tm_min,
+               local_tm.tm_sec);
+    }
   }
-  vTaskDelay(pdMS_TO_TICKS(50) + 1);
+
+  portENTER_CRITICAL(&g_services->mux);
+  g_services->synced_tm = local_tm;
+  g_services->phase = UiPhase::NtpSynced;
+  portEXIT_CRITICAL(&g_services->mux);
+
+  render_current_ui();
+}
+
+void ensure_services() {
+  if (g_services) return;
+  g_services = std::make_unique<WifiServices>();
+
+  NvsStore::init_flash().log_error(TAG, "NvsStore::init_flash");
+  setenv("TZ", TIMEZONE, 1);
+  tzset();
+
+  initialize_network_logger(4096, false);
+  esp_log_level_set("wifi", ESP_LOG_WARN);
+  esp_log_level_set("wifi_init", ESP_LOG_WARN);
+
+  if (EspError err = g_services->net_stack.start()) {
+    err.log(TAG, "NetStack::start failed");
+  }
+  if (EspError err = g_services->ntp.init({
+          .server = "pool.ntp.org",
+          .on_sync = &on_ntp_synced,
+      })) {
+    err.log(TAG, "NtpClient::init failed");
+  }
+}
+
+void on_wifi_ready(EspResult<std::string> qrcode, void* /*ctx*/) {
+  if (!g_services) return;
+  if (!qrcode) {
+    qrcode.strip().log_error(TAG, "Wi-Fi init / DPP provisioning failed");
+    portENTER_CRITICAL(&g_services->mux);
+    g_services->phase = UiPhase::Error;
+    portEXIT_CRITICAL(&g_services->mux);
+    main_loop.push_func(&render_ui_on_main_loop, nullptr);
+    return;
+  }
+
+  if (qrcode->empty()) {
+    ESP_LOGI(TAG, "Wi-Fi credentials available; connecting to AP");
+    return;
+  }
+
+  ESP_LOGI(TAG, "DPP provisioning QR code ready");
+  portENTER_CRITICAL(&g_services->mux);
+  g_services->qr_payload = *qrcode;
+  g_services->phase = UiPhase::ProvisioningQr;
+  portEXIT_CRITICAL(&g_services->mux);
+  main_loop.push_func(&render_ui_on_main_loop, nullptr);
+}
+
+void on_wifi_got_ip(const esp_netif_ip_info_t& ip_info, void* /*ctx*/) {
+  if (!g_services) return;
+  char ip_buf[IP4ADDR_STRLEN_MAX] = {};
+  esp_ip4addr_ntoa(&ip_info.ip, ip_buf, sizeof(ip_buf));
+
+  portENTER_CRITICAL(&g_services->mux);
+  std::strncpy(g_services->ip_str, ip_buf, sizeof(g_services->ip_str) - 1);
+  g_services->ip_str[sizeof(g_services->ip_str) - 1] = '\0';
+  g_services->phase = UiPhase::Ready;
+  portEXIT_CRITICAL(&g_services->mux);
+  g_services->connected.store(true, std::memory_order_release);
+
+  g_services->ntp.start();
+
+  if (!g_services->http_logger_started) {
+    if (auto server = install_network_logger_routes(nullptr); !server) {
+      server.strip().log_error(TAG, "Failed to start network logger HTTP");
+    } else {
+      g_services->http_logger_started = true;
+    }
+  }
+
+#ifdef CARDIE_MQTT_URI
+  if (!g_services->mqtt_started) {
+    esp_mqtt_client_config_t mqtt_cfg = {};
+    mqtt_cfg.broker.address.uri = CARDIE_MQTT_URI;
+    mqtt_cfg.outbox.limit = 8192;
+#ifdef CARDIE_MQTT_USER
+    mqtt_cfg.credentials.username = CARDIE_MQTT_USER;
+#endif
+#ifdef CARDIE_MQTT_PASS
+    mqtt_cfg.credentials.authentication.password = CARDIE_MQTT_PASS;
+#endif
+    if (cardie_device.begin(mqtt_cfg).log_error(TAG, "Failed to start HAPPY MQTT client")) {
+      g_services->mqtt_started = true;
+    }
+  }
+#else
+  ESP_LOGI(TAG, "No src/network/mqtt_config.h defined; running Wi-Fi + NTP + HTTP log mode");
+#endif
+
+  main_loop.push_func(&render_ui_on_main_loop, nullptr);
+}
+
+void on_wifi_disconnected(void* /*ctx*/) {
+  if (!g_services) return;
+  g_services->connected.store(false, std::memory_order_release);
+  portENTER_CRITICAL(&g_services->mux);
+  g_services->ip_str[0] = '\0';
+  portEXIT_CRITICAL(&g_services->mux);
+}
+
+void finish_overlay_on_main_loop(void*) {
+  if (!g_overlay) return;
+  auto on_done = g_overlay->on_done;
+  void* on_done_ctx = g_overlay->on_done_ctx;
+
+  halpp::BoardPower::set_status_led(false);
+  g_overlay->boot_btn.reset();
+  // `task` has already stopped (inflight_count == 0), so destroying `g_overlay` is immediate.
+  g_overlay.reset();
+
+  halpp::default_display().wait_for_commit();
+  if (on_done) on_done(on_done_ctx);
+}
+
+void on_overlay_stop(MainLoopTask<WifiOverlay>& /*task*/) {
+  main_loop.push_func(&finish_overlay_on_main_loop, nullptr);
+}
+
+std::optional<uint32_t> on_overlay_step(MainLoopTask<WifiOverlay>& task) {
+  WifiOverlay* ov = task.data();
+  if (!ov || ov->stopping) return std::nullopt;
+
+  if (esp_timer_get_time() >= ov->idle_deadline_us) {
+    ESP_LOGI(TAG, "Wi-Fi/OTA idle timeout; returning to menu");
+    ov->stopping = true;
+    return std::nullopt;
+  }
+
+  ov->led_state = !ov->led_state;
+  halpp::BoardPower::set_status_led(ov->led_state);
+  return kLedToggleMs;
+}
+
+void on_boot_edge_main_loop(void* arg) {
+  if (!g_overlay || g_overlay->stopping) return;
+  const bool level = (arg != nullptr);
+  if (level) {
+    // Button released (HIGH).
+    if (g_overlay->exit_on_release) {
+      ESP_LOGI(TAG, "BOOT released; returning from Wi-Fi / OTA screen");
+      g_overlay->stopping = true;
+      g_overlay->task.politely_request_stop();
+    } else {
+      g_overlay->boot_released = true;
+    }
+  } else {
+    // Button pressed (LOW).
+    if (g_overlay->boot_released) {
+      g_overlay->exit_on_release = true;
+    }
+  }
+}
+
+void on_boot_changed_timer(bool level, void* /*ctx*/) {
+  main_loop.push_func(&on_boot_edge_main_loop, level ? reinterpret_cast<void*>(1) : nullptr);
 }
 
 }  // namespace
 
 bool is_wifi_connected() {
-  return g_connected.load(std::memory_order_acquire);
+  return g_services && g_services->connected.load(std::memory_order_acquire);
 }
 
 bool get_wifi_ip_address(char* buf, size_t buf_len) {
   if (!buf || buf_len == 0) return false;
-  portENTER_CRITICAL(&g_state_mux);
-  const bool connected = g_connected.load(std::memory_order_acquire) && g_ip_str[0] != '\0';
+  if (!g_services) {
+    buf[0] = '\0';
+    return false;
+  }
+  portENTER_CRITICAL(&g_services->mux);
+  const bool connected =
+      g_services->connected.load(std::memory_order_acquire) && g_services->ip_str[0] != '\0';
   if (connected) {
-    std::strncpy(buf, g_ip_str, buf_len - 1);
+    std::strncpy(buf, g_services->ip_str, buf_len - 1);
     buf[buf_len - 1] = '\0';
   } else {
     buf[0] = '\0';
   }
-  portEXIT_CRITICAL(&g_state_mux);
+  portEXIT_CRITICAL(&g_services->mux);
   return connected;
 }
 
-void run_wifi_ota_mode(bool force_provision) {
+void start_wifi_ota_mode(bool force_provision, void (*on_done)(void*), void* on_done_ctx) {
   ESP_LOGI(TAG, "Entering Wi-Fi / OTA mode (force_provision=%d)", force_provision);
   halpp::BoardPower::set_status_led(true);
 
-  ensure_network_stack();
+  ensure_services();
+
+  g_overlay = std::make_unique<WifiOverlay>();
+  g_overlay->on_done = on_done;
+  g_overlay->on_done_ctx = on_done_ctx;
+  g_overlay->idle_deadline_us =
+      esp_timer_get_time() + static_cast<int64_t>(kWifiIdleTimeoutMs) * 1000LL;
+  g_overlay->boot_released = !halpp::BoardPower::is_boot_button_pressed();
+
+  g_overlay->boot_btn.emplace(halpp::config::System::PIN_BOOT);
+  g_overlay->boot_btn
+      ->begin({
+          .debounce_ms = kDebounceMs,
+          .intr_type = GPIO_INTR_ANYEDGE,
+          .pull_mode = GPIO_PULLUP_ONLY,
+          .on_changed = &on_boot_changed_timer,
+          .ctx = nullptr,
+      })
+      .log_error(TAG, "DebouncedInput begin failed");
 
   if (force_provision) {
-    if (g_wifi.is_provisioning()) {
+    if (g_services->wifi.is_provisioning()) {
       esp_supp_dpp_stop_listen();
       esp_supp_dpp_deinit();
     }
-    g_wifi.reset();
-    g_connected.store(false, std::memory_order_release);
-    portENTER_CRITICAL(&g_state_mux);
-    g_ip_str[0] = '\0';
-    g_qr_payload.clear();
-    g_ui_phase = UiPhase::Connecting;
-    portEXIT_CRITICAL(&g_state_mux);
-    g_ui_dirty.store(false, std::memory_order_release);
+    g_services->wifi.reset();
+    g_services->connected.store(false, std::memory_order_release);
+    portENTER_CRITICAL(&g_services->mux);
+    g_services->ip_str[0] = '\0';
+    g_services->qr_payload.clear();
+    g_services->phase = UiPhase::Connecting;
+    portEXIT_CRITICAL(&g_services->mux);
 
     render_status_card("Provision Wi-Fi", "Starting DPP QR...\n\nPress BOOT to cancel.", 0xFFE600);
     halpp::default_display()
         .refresh_async(halpp::EpdRefreshMode::Fast)
         .log_error(TAG, "refresh_async(Provision) failed");
 
-    g_wifi.start({
+    g_services->wifi.start({
         .ssid = nullptr,
         .password = nullptr,
         .ignore_stored_credentials = true,
@@ -341,19 +427,19 @@ void run_wifi_ota_mode(bool force_provision) {
         .ctx = nullptr,
     });
   } else if (is_wifi_connected()) {
-    g_ui_dirty.store(true, std::memory_order_release);
+    render_current_ui();
   } else {
-    if (g_wifi.is_provisioning()) {
+    if (g_services->wifi.is_provisioning()) {
       esp_supp_dpp_stop_listen();
       esp_supp_dpp_deinit();
-      g_wifi.reset();
+      g_services->wifi.reset();
     }
-    portENTER_CRITICAL(&g_state_mux);
-    g_ui_phase = UiPhase::Connecting;
-    portEXIT_CRITICAL(&g_state_mux);
-    g_ui_dirty.store(true, std::memory_order_release);
+    portENTER_CRITICAL(&g_services->mux);
+    g_services->phase = UiPhase::Connecting;
+    portEXIT_CRITICAL(&g_services->mux);
+    render_current_ui();
 
-    g_wifi.start({
+    g_services->wifi.start({
         .ssid = kDefaultWifiSsid,
         .password = kDefaultWifiPass,
         .ignore_stored_credentials = false,
@@ -364,38 +450,8 @@ void run_wifi_ota_mode(bool force_provision) {
     });
   }
 
-  bool led_state = true;
-  bool boot_released = !halpp::BoardPower::is_boot_button_pressed();
-  uint32_t elapsed_ms = 0;
-  uint32_t led_elapsed_ms = 0;
-
-  while (elapsed_ms < kWifiIdleTimeoutMs) {
-    if (g_ui_dirty.exchange(false, std::memory_order_acq_rel)) {
-      elapsed_ms = 0;
-      render_current_ui();
-    }
-
-    const bool boot_pressed = halpp::BoardPower::is_boot_button_pressed();
-    if (!boot_pressed) {
-      boot_released = true;
-    } else if (boot_released) {
-      ESP_LOGI(TAG, "BOOT pressed; returning from Wi-Fi / OTA screen");
-      break;
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(kPollMs) + 1);
-    elapsed_ms += kPollMs;
-    led_elapsed_ms += kPollMs;
-    if (led_elapsed_ms >= kLedToggleMs) {
-      led_elapsed_ms = 0;
-      led_state = !led_state;
-      halpp::BoardPower::set_status_led(led_state);
-    }
-  }
-
-  halpp::BoardPower::set_status_led(false);
-  wait_for_boot_release();
-  halpp::default_display().wait_for_commit();
+  g_overlay->task.start({.name = "wifi_ota"}, g_overlay.get(), &on_overlay_step, &on_overlay_stop)
+      .log_error(TAG, "WifiOverlay task start failed");
 }
 
 }  // namespace cardie

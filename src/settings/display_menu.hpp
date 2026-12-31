@@ -1,12 +1,12 @@
 #pragma once
 
-#include <span>
+#include <array>
 
 #include "lvly/composite/epd_menu.h"
 
 namespace cardie::settings {
 
-// Returns ROM-resident Display settings submenu items ("Display Test" -> refresh benchmarks).
-std::span<const lvly::EpdMenuItem> display_menu_items();
+// ROM-resident Display settings submenu ("Display Test" -> refresh benchmarks).
+extern const std::array<lvly::EpdMenuItem, 1> kDisplayMenuItems;
 
 }  // namespace cardie::settings

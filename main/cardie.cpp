@@ -9,6 +9,7 @@
 
 #include "card_ui.hpp"
 #include "espbase/boot/delayed_pm_enable.hpp"
+#include "espbase/main_loop.hpp"
 #include "espbase/nvs_store.hpp"
 #include "halpp/audio/es8311.hpp"
 #include "halpp/audio/tts.hpp"
@@ -32,6 +33,8 @@ static RTC_DATA_ATTR uint32_t s_wake_count = 0;
 
 namespace {
 
+halpp::WakeSource g_wake_source = halpp::WakeSource::ColdBoot;
+
 constexpr int kQuietStartMinutes = 20 * 60 + 30;  // 20:30 (8:30 PM)
 constexpr int kQuietEndMinutes = 7 * 60;          // 07:00 (7:00 AM)
 
@@ -51,65 +54,8 @@ bool check_pwr_long_press() {
   return held_ms >= kPwrLongPressMs;
 }
 
-}  // namespace
-
-extern "C" void app_main(void) {
-  // 1. Latch VBAT MOSFET immediately so battery-powered boots stay energized.
-  halpp::BoardPower::latch_vbat();
-
-  const halpp::WakeSource wake = halpp::BoardPower::wakeup_source();
-  ++s_wake_count;
-
-  // Enable DFS + automatic light sleep so the ~17-20 s e-Paper refresh wait runs at ~1 mA on
-  // battery. CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y holds ESP_PM_NO_LIGHT_SLEEP whenever a USB
-  // host is sending SOFs, and a 1 s boot window ensures Windows finishes USB re-enumeration after
-  // any deep-sleep wake before light sleep can engage.
-  delayed_pm_enable({
-      .boot_window_ms = 1000,
-      .pin_boot = halpp::config::System::PIN_BOOT,
-      .disable_sleep_on_gpio0_press = false,
-      .light_sleep_enable = true,
-      .max_freq_mhz = 240,
-  });
-
-  ESP_LOGI(TAG, "Cardie boot #%lu (wake=%s, usb=%s)", static_cast<unsigned long>(s_wake_count),
-           halpp::wake_source_name(wake), usb_serial_jtag_is_connected() ? "yes" : "no");
-
-  // 2. Initialize NVS and low-power peripherals (I2C, RTC, SHTC3, Battery ADC, e-Paper + LVGL).
-  NvsStore::init_flash().log_error(TAG, "NvsStore::init_flash failed");
-  (void)I2CMaster::instance();
-  if (EspError err = halpp::Pcf85063A::init_default()) {
-    err.log(TAG, "PCF85063A init failed");
-  } else {
-    halpp::Pcf85063A::default_instance().clear_alarm_flag().log_error(TAG, "clear_alarm_flag");
-  }
-  if (EspError err = halpp::sensors::Shtc3::init_default()) {
-    err.log(TAG, "SHTC3 init failed");
-  }
-  if (EspError err = halpp::Battery::init_default()) {
-    err.log(TAG, "Battery init failed");
-  }
-  if (EspError err = halpp::Display::init_default()) {
-    err.log(TAG, "Display init failed");
-  } else if (EspError lv_err = halpp::Display::instance().init_lvgl()) {
-    lv_err.log(TAG, "LVGL init failed");
-  }
-
-  // 3. Long-press PWR -> render Powered Off badge and cut VBAT latch (~0 uA).
-  if (wake == halpp::WakeSource::PwrButton && check_pwr_long_press()) {
-    ESP_LOGI(TAG, "PWR long-press detected; powering off");
-    cardie::render_status_card("Power Off", "Press PWR to wake.\nRTC remains active.", 0xDC1414);
-    halpp::default_display().set_refresh_mode(halpp::EpdRefreshMode::Fast);
-    halpp::Display::instance().refresh_now();
-    halpp::BoardPower::power_off();
-  }
-
-  // 4. BOOT button wake (or BOOT held on cold boot) -> open single-button e-Paper menu.
-  if (wake == halpp::WakeSource::BootButton || halpp::BoardPower::is_boot_button_pressed()) {
-    cardie::run_menu_mode();
-  }
-
-  // 5. Normal offline Sensor & Clock Card cycle: sample sensors -> commit e-Paper -> deep sleep.
+[[noreturn]] void run_sensor_card_and_sleep(halpp::WakeSource wake) {
+  // Normal offline Sensor & Clock Card cycle: sample sensors -> commit e-Paper -> deep sleep.
   cardie::CardData data;
   data.wake_count = s_wake_count;
   data.wake_source = wake;
@@ -175,7 +121,7 @@ extern "C" void app_main(void) {
 
   halpp::default_display().wait_for_commit();
 
-  // 6. Schedule next RTC alarm and enter deep sleep (holding BAT_Control HIGH for RTC_INT wake).
+  // Schedule next RTC alarm and enter deep sleep (holding BAT_Control HIGH for RTC_INT wake).
   if (halpp::Pcf85063A::has_default_instance()) {
     if (EspError err =
             halpp::Pcf85063A::default_instance().set_alarm_in_seconds(kSleepIntervalSec)) {
@@ -187,4 +133,70 @@ extern "C" void app_main(void) {
   }
 
   halpp::BoardPower::enter_deep_sleep();
+}
+
+void on_menu_exit() { run_sensor_card_and_sleep(g_wake_source); }
+
+}  // namespace
+
+extern "C" void app_main(void) {
+  // 1. Latch VBAT MOSFET immediately so battery-powered boots stay energized.
+  halpp::BoardPower::latch_vbat();
+
+  const halpp::WakeSource wake = halpp::BoardPower::wakeup_source();
+  ++s_wake_count;
+
+  // Enable DFS + automatic light sleep so the ~17-20 s e-Paper refresh wait runs at ~1 mA on
+  // battery. CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y holds ESP_PM_NO_LIGHT_SLEEP whenever a USB
+  // host is sending SOFs, and a 1 s boot window ensures Windows finishes USB re-enumeration after
+  // any deep-sleep wake before light sleep can engage.
+  delayed_pm_enable({
+      .boot_window_ms = 1000,
+      .pin_boot = halpp::config::System::PIN_BOOT,
+      .disable_sleep_on_gpio0_press = false,
+      .light_sleep_enable = true,
+      .max_freq_mhz = 240,
+  });
+
+  ESP_LOGI(TAG, "Cardie boot #%lu (wake=%s, usb=%s)", static_cast<unsigned long>(s_wake_count),
+           halpp::wake_source_name(wake), usb_serial_jtag_is_connected() ? "yes" : "no");
+
+  // 2. Initialize NVS and low-power peripherals (I2C, RTC, SHTC3, Battery ADC, e-Paper + LVGL).
+  NvsStore::init_flash().log_error(TAG, "NvsStore::init_flash failed");
+  (void)I2CMaster::instance();
+  if (EspError err = halpp::Pcf85063A::init_default()) {
+    err.log(TAG, "PCF85063A init failed");
+  } else {
+    halpp::Pcf85063A::default_instance().clear_alarm_flag().log_error(TAG, "clear_alarm_flag");
+  }
+  if (EspError err = halpp::sensors::Shtc3::init_default()) {
+    err.log(TAG, "SHTC3 init failed");
+  }
+  if (EspError err = halpp::Battery::init_default()) {
+    err.log(TAG, "Battery init failed");
+  }
+  if (EspError err = halpp::Display::init_default()) {
+    err.log(TAG, "Display init failed");
+  } else if (EspError lv_err = halpp::Display::instance().init_lvgl()) {
+    lv_err.log(TAG, "LVGL init failed");
+  }
+
+  // 3. Long-press PWR -> render Powered Off badge and cut VBAT latch (~0 uA).
+  if (wake == halpp::WakeSource::PwrButton && check_pwr_long_press()) {
+    ESP_LOGI(TAG, "PWR long-press detected; powering off");
+    cardie::render_status_card("Power Off", "Press PWR to wake.\nRTC remains active.", 0xDC1414);
+    halpp::default_display().set_refresh_mode(halpp::EpdRefreshMode::Fast);
+    halpp::Display::instance().refresh_now();
+    halpp::BoardPower::power_off();
+  }
+
+  // 4. BOOT button wake (or BOOT held on cold boot) -> run event-driven menu on main_loop.
+  g_wake_source = wake;
+  if (wake == halpp::WakeSource::BootButton || halpp::BoardPower::is_boot_button_pressed()) {
+    cardie::start_menu_mode(&on_menu_exit);
+    main_loop.run_forever();
+  }
+
+  // 5. Normal offline Sensor & Clock Card cycle: sample sensors -> commit e-Paper -> deep sleep.
+  run_sensor_card_and_sleep(wake);
 }

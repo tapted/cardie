@@ -1,13 +1,12 @@
 #pragma once
 
-#include <span>
+#include <array>
 
 #include "lvly/composite/epd_menu.h"
 
 namespace cardie::settings {
 
-// Returns ROM-resident Audio settings submenu items ("Volume", "Speak Daytime", "Speak Always",
-// "Speak Never") with dynamic label formatting backed by MenuContext and NVS.
-std::span<const lvly::EpdMenuItem> audio_menu_items();
+// ROM-resident Audio settings submenu ("Volume", "Speak Daytime", "Speak Always", "Speak Never").
+extern const std::array<lvly::EpdMenuItem, 4> kAudioMenuItems;
 
 }  // namespace cardie::settings

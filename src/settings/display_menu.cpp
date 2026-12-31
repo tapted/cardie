@@ -79,14 +79,10 @@ constexpr std::array<lvly::EpdMenuItem, 4> kDisplayTestItems = {{
     {.label = "Reset Mode", .on_activate = &on_reset_display_mode},
 }};
 
-constexpr std::array<lvly::EpdMenuItem, 1> kDisplayItems = {{
-    {.label = "Display Test", .submenu = kDisplayTestItems},
-}};
-
 }  // namespace
 
-std::span<const lvly::EpdMenuItem> display_menu_items() {
-  return kDisplayItems;
-}
+const std::array<lvly::EpdMenuItem, 1> kDisplayMenuItems = {{
+    {.label = "Display Test", .submenu = kDisplayTestItems},
+}};
 
 }  // namespace cardie::settings
