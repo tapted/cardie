@@ -9,12 +9,14 @@
 #include <lvgl.h>
 
 #include "card_ui.hpp"
+#include "halpp/audio/es8311.hpp"
+#include "halpp/audio/tts.hpp"
 #include "halpp/display/default_display.hpp"
 #include "halpp/display/display.hpp"
 #include "halpp/system/board_power.hpp"
 #include "lvly/composite/epd_menu.h"
 #include "lvly/screen.h"
-#include "tts.hpp"
+#include "voice_memo.hpp"
 #include "wifi_ota.hpp"
 
 static constexpr char TAG[] = "cardie::menu";
@@ -30,8 +32,9 @@ constexpr uint32_t kIdleTimeoutMs = 60000;  // 60 s inactivity -> exit menu & sl
 
 struct MenuContext {
   lvly::EpdMenu* menu = nullptr;
-  cardie::SpeechHandle* speech = nullptr;
+  halpp::SpeechHandle* speech = nullptr;
   bool exited = false;
+  bool enter_voice_memo = false;
   bool needs_redraw = false;
   bool force_redraw = false;
 };
@@ -94,8 +97,7 @@ void on_wifi_ota(void* ctx) {
 
 void on_voice_memo(void* ctx) {
   auto* state = static_cast<MenuContext*>(ctx);
-  ESP_LOGI(TAG, "Voice memo selected (stub)");
-  cardie::speak_async(*state->speech, "Voice memo coming soon.").log_error(TAG, "speak memo");
+  state->enter_voice_memo = true;
 }
 
 void on_bench_std_120(void* ctx) {
@@ -146,7 +148,8 @@ void run_menu_mode() {
 
   MenuContext state{};
   lvly::EpdMenu menu;
-  cardie::SpeechHandle speech;
+  halpp::Es8311 speaker;
+  halpp::SpeechHandle speech(speaker);
   speech.set_keep_warm(true);
   state.menu = &menu;
   state.speech = &speech;
@@ -165,7 +168,7 @@ void run_menu_mode() {
       {.label = "Power Off", .on_activate = &on_power_off, .ctx = &state},
   }};
 
-  {
+  auto mount_root_menu = [&](size_t select_index) {
     halpp::Display::Guard lock;
     auto scr = lvly::Screen::active();
     lv_obj_clean(scr.get_lv_obj());
@@ -184,7 +187,11 @@ void run_menu_mode() {
                           .gap = 1,
                       });
     menu.set_root("Menu", root_items, &on_exit, &state);
-  }
+    if (select_index > 0 && select_index < menu.item_count()) {
+      menu.select(select_index);
+    }
+  };
+  mount_root_menu(0);
 
   auto& epd = halpp::default_display();
   epd.set_refresh_mode(halpp::EpdRefreshMode::Fast);
@@ -207,7 +214,7 @@ void run_menu_mode() {
   // Wait for the wake BOOT press to be released before reading
   // menu input.
   wait_for_boot_release();
-  cardie::speak_async(speech, "Menu. Exit.").log_error(TAG, "speak initial menu");
+  halpp::speak_async(speech, "Menu. Exit.").log_error(TAG, "speak initial menu");
   schedule_refresh(epd.refresh_mode());
 
   int64_t last_activity_us = esp_timer_get_time();
@@ -276,11 +283,21 @@ void run_menu_mode() {
         new_title = menu.current_title();
       }
 
-      if (res == lvly::EpdMenuActionResult::EnteredSubmenu ||
+      if (state.enter_voice_memo) {
+        state.enter_voice_memo = false;
+        epd.wait_for_commit();
+        pending_refresh = false;
+        cardie::run_voice_memo_mode(speech);
+        // Restore root menu screen with "Voice Memo" (index 2) highlighted.
+        mount_root_menu(2);
+        halpp::speak_async(speech, "Menu. Voice Memo.").log_error(TAG, "speak return root");
+        schedule_refresh(epd.refresh_mode());
+        last_activity_us = esp_timer_get_time();
+      } else if (res == lvly::EpdMenuActionResult::EnteredSubmenu ||
           res == lvly::EpdMenuActionResult::NavigatedBack) {
         char phrase[64];
         std::snprintf(phrase, sizeof(phrase), "%s. %s.", new_title, new_label);
-        cardie::speak_async(speech, phrase).log_error(TAG, "speak submenu");
+        halpp::speak_async(speech, phrase).log_error(TAG, "speak submenu");
         schedule_refresh(epd.refresh_mode());
       } else if (state.needs_redraw) {
         schedule_refresh(epd.refresh_mode(), state.force_redraw);
@@ -301,7 +318,7 @@ void run_menu_mode() {
       ESP_LOGI(TAG, "Menu selection -> %s", selected_label);
       // Interruptible spoken feedback now; defer e-Paper refresh
       // until taps settle.
-      cardie::speak_async(speech, selected_label).log_error(TAG, "speak menu item");
+      halpp::speak_async(speech, selected_label).log_error(TAG, "speak menu item");
       schedule_refresh(epd.refresh_mode());
     }
   }

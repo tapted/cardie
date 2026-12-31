@@ -1,6 +1,6 @@
 dependencies:
   espeak_ng:
-    component_hash: d68f67a31362e86eba2c7e006a1b6566271375f8812242fff44731dc3ebdbcdd
+    component_hash: 03506698b7e85563059cb2fc293e75bd0423adbc086881cae8af7bd421ad9135
     dependencies:
     - name: idf
       version: '>=5.5.0'
@@ -8,7 +8,87 @@ dependencies:
       git: https://github.com/tapted/espeak-ng.git
       path: .
       type: git
-    version: 406b2d7c425d6575650ee299251c6a4b521dd9ed
+    version: 056ce5cd65be2d6a8aad3ac355f01d1d71ce4a6d
+  espressif/esp_asrc:
+    component_hash: 2c571d5c6648e78775c56bfcaf905781a3269939c11cd343c2b978596c11e08a
+    dependencies:
+    - name: espressif/esp_audio_effects
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~1.4
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.2.0
+  espressif/esp_audio_codec:
+    component_hash: 97643cfbc71e68b2bbf6aeaf91d1a5e385ece2accf94660710584c985dd3e1fc
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 2.7.0
+  espressif/esp_audio_effects:
+    component_hash: fee5de9f83ff3bae36b43b022c2aaadbd8127040876c35931fb70b4fb481ef1e
+    dependencies:
+    - name: espressif/gmf_fft
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~1.1
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.4.6
+  espressif/esp_muxer:
+    component_hash: fd0719e2d5210af61681b4e33e30124331545d2171fe0ab36741e5c9c71a3cbe
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.2.5
+  espressif/gmf_audio:
+    component_hash: 50ec0db7a8399543f4b2eb70e048acedbdfa48b8f8e7380b3766f7ef5ddd3e05
+    dependencies:
+    - name: espressif/esp_asrc
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~1.2
+    - name: espressif/esp_audio_codec
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~2.7
+    - name: espressif/esp_audio_effects
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~1.4
+    - name: espressif/esp_muxer
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~1.2
+    - name: espressif/gmf_core
+      registry_url: https://components.espressif.com
+      require: private
+      version: ~1.2
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.2.1
+  espressif/gmf_core:
+    component_hash: 48dd90085949d061d3886ee5a3cf0b70c1f15ef14cba1113c9d2988749682af4
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.2.1
+  espressif/gmf_fft:
+    component_hash: de42f5953b90989ca6588bacd69b0908c7265f4f1eaea8b1d3f163e705661bd4
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.1.0
   espressif/mqtt:
     component_hash: ffe3c2866ca7c7db72b93ce6103026036ad21f6fa6efe03ae68d054f2cc4e18d
     dependencies:
@@ -64,6 +144,19 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 9.6.0
+  sanotts:
+    component_hash: d8e64cf4efcc9ae8c5287d770700c07208873952e450f02b8ea242025d8eafaa
+    dependencies:
+    - name: idf
+      version: '>=5.5.0'
+    - git: https://github.com/tapted/espeak-ng.git
+      name: espeak_ng
+      version: esp-idf
+    source:
+      git: https://github.com/tapted/sanoTTS.git
+      path: .
+      type: git
+    version: 85e4a5981d378eb751ead02f6c4ac5ff81998d7e
   stack_json:
     component_hash: 83e246a699c3473ecc3faef86c5bf83f7056c3c79f1bf207b82342b48f7d844a
     dependencies:
@@ -75,12 +168,13 @@ dependencies:
       type: git
     version: 98d6261b0c31ce0bc6666c97e1b124463fe4cab4
 direct_dependencies:
-- espeak_ng
+- espressif/gmf_audio
 - espressif/mqtt
 - idf
 - joltwallet/littlefs
 - lvgl/lvgl
+- sanotts
 - stack_json
-manifest_hash: c322f62fe30d8250be33c2185e4ce98476e818f50e1e32264517d9410f339611
+manifest_hash: 45eac4510d04d86410bf96e95dba42b8ba6cdeef3518085ec075c197f19a8d23
 target: esp32s3
 version: 3.0.0
