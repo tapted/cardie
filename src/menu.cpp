@@ -14,7 +14,6 @@
 #include "halpp/system/board_power.hpp"
 #include "lvly/composite/epd_menu.h"
 #include "lvly/screen.h"
-#include "number_words.hpp"
 #include "tts.hpp"
 #include "wifi_ota.hpp"
 
@@ -72,9 +71,8 @@ void run_refresh_benchmark(MenuContext& state, const char* label, halpp::EpdRefr
   // Restore Auto-PTL after the benchmark so subsequent menu taps diff cleanly.
   epd.set_partial_mode(halpp::EpdPartialMode::Auto);
 
-  const std::string sec_words = cardie::decimal_to_words(secs);
   char msg[64];
-  std::snprintf(msg, sizeof(msg), "%s seconds.", sec_words.c_str());
+  std::snprintf(msg, sizeof(msg), "%.1f seconds.", static_cast<double>(secs));
   state.speech->speak_blocking(msg).log_error(TAG, "speak benchmark result");
 }
 
