@@ -58,6 +58,7 @@ extern "C" void app_main(void) {
       .pin_boot = halpp::config::System::PIN_BOOT,
       .disable_sleep_on_gpio0_press = false,
       .light_sleep_enable = true,
+      .max_freq_mhz = 240,
   });
 
   ESP_LOGI(TAG, "Cardie boot #%lu (wake=%s, usb=%s)", static_cast<unsigned long>(s_wake_count),

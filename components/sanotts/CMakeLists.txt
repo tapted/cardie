@@ -14,7 +14,7 @@ idf_component_register(
         "${SANOTTS_ROOT}/mcu/include"
         "${SANOTTS_ROOT}/arduino/src"
         "${VOICE_META_DIR}"
-    REQUIRES esp_timer spiffs espeak_ng
+    REQUIRES esp_hw_support esp_timer spiffs espeak_ng
 )
 
 if(CMAKE_BUILD_EARLY_EXPANSION)
@@ -35,4 +35,4 @@ target_sources(${COMPONENT_LIB} PRIVATE "${GENERATED}/model_blobs.S")
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE SNT_NANO_FAST_MATH)
 target_compile_options(${COMPONENT_LIB} PRIVATE
-    "$<$<COMPILE_LANGUAGE:C>:-std=gnu11;-O2;-Wno-unused-function;-Wno-unused-variable>")
+    "$<$<COMPILE_LANGUAGE:C>:-std=gnu11;-O3;-Wno-unused-function;-Wno-unused-variable>")

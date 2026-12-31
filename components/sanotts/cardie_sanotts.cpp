@@ -6,7 +6,9 @@
 #include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_private/esp_clk.h>
 #include <esp_spiffs.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -18,6 +20,9 @@ extern "C" {
 #include "espeak-ng/speak_lib.h"
 #include "nano_q8_meta.h"
 #include "snt_nano.h"
+
+bool snt_port_esp32s3_start_worker(void);
+void snt_port_esp32s3_stop_worker(void);
 }
 
 namespace cardie::sanotts {
@@ -312,6 +317,7 @@ struct PcmBridge {
   PcmSink sink = nullptr;
   void* user = nullptr;
   std::array<int16_t, 512> buf{};
+  int64_t sink_wait_us = 0;
 };
 
 int float_to_s16_cb(const float* pcm, int count, void* arg) {
@@ -326,7 +332,10 @@ int float_to_s16_cb(const float* pcm, int count, void* arg) {
       if (!std::isfinite(s)) return 1;
       bridge->buf[i] = static_cast<int16_t>(std::clamp(s, -1.0f, 1.0f) * 32767.0f);
     }
-    if (bridge->sink(bridge->buf.data(), static_cast<size_t>(chunk), bridge->user) != 0) {
+    const int64_t t0 = esp_timer_get_time();
+    const int rc = bridge->sink(bridge->buf.data(), static_cast<size_t>(chunk), bridge->user);
+    bridge->sink_wait_us += esp_timer_get_time() - t0;
+    if (rc != 0) {
       return 1;
     }
     offset += chunk;
@@ -392,9 +401,11 @@ void synth_worker(void* arg) {
       .dur_override = nullptr,
       .noise_seed = seed,
   };
+  const bool dual_core = snt_port_esp32s3_start_worker();
   snt_nano_stats stats = {};
   const int rc = snt_nano_synthesize(&cfg, ids.data(), static_cast<int>(ids.size()),
                                      &float_to_s16_cb, &bridge, &stats);
+  snt_port_esp32s3_stop_worker();
   heap_caps_free(arena);
 
   if (rc != 0) {
@@ -404,9 +415,14 @@ void synth_worker(void* arg) {
     job->result = ESP_FAIL;
   } else {
     const float audio_s = static_cast<float>(stats.samples) / static_cast<float>(kSampleRateHz);
-    const float synth_s = static_cast<float>(stats.elapsed_us) / 1e6f;
-    ESP_LOGI(TAG, "Synthesized %.2fs in %.2fs (RTF=%.2f, peak=%u B %s, stack_hwm=%lu B)", audio_s,
-             synth_s, audio_s > 0.0f ? (synth_s / audio_s) : 0.0f,
+    const float wall_s = static_cast<float>(stats.elapsed_us) / 1e6f;
+    const float cpu_s =
+        static_cast<float>(std::max<int64_t>(0, stats.elapsed_us - bridge.sink_wait_us)) / 1e6f;
+    ESP_LOGI(TAG,
+             "Synthesized %.2fs in %.2fs cpu / %.2fs wall (RTF=%.2f, %d MHz, %d-core, peak=%u B %s, "
+             "stack_hwm=%lu B)",
+             audio_s, cpu_s, wall_s, audio_s > 0.0f ? (cpu_s / audio_s) : 0.0f,
+             static_cast<int>(esp_clk_cpu_freq() / 1000000), dual_core ? 2 : 1,
              static_cast<unsigned>(stats.arena_peak), arena_internal ? "SRAM" : "PSRAM",
              static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)));
     job->result = ESP_OK;
@@ -432,7 +448,9 @@ esp_err_t synthesize_blocking(const char* text, PcmSink sink, void* user) {
       .result = ESP_FAIL,
   };
 
-  BaseType_t ok = xTaskCreate(&synth_worker, "sanotts", kWorkerStackBytes, &job, 3, nullptr);
+  // Pin synthesis coordinator to Core 0 so the Core-1 parallel worker uses g_scr[1] exclusively.
+  BaseType_t ok =
+      xTaskCreatePinnedToCore(&synth_worker, "sanotts", kWorkerStackBytes, &job, 3, nullptr, 0);
   if (ok != pdPASS) {
     vSemaphoreDelete(sem);
     ESP_LOGE(TAG, "Failed to spawn sanotts worker task");
