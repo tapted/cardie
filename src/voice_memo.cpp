@@ -183,11 +183,19 @@ esp_gmf_err_io_t record_in_acquire(void* handle, esp_gmf_payload_t* load, uint32
   const size_t total = already + filled;
   ctx->pcm_bytes_read.store(total, std::memory_order_release);
 
-  // Stop requested mid-frame or reached max recording length: emit partial or zero frame + EOS.
-  const bool done = ctx->stop_requested.load(std::memory_order_acquire) ||
-                    total >= kMaxRecordPcmBytes;
+  // If stop was requested before we captured a complete Opus frame, emit an empty EOS frame now.
+  // Never combine valid_size > 0 with is_done = true: esp_gmf_audio_muxer only flushes and closes
+  // the Ogg muxer reliably on an explicit {valid_size = 0, is_done = true} EOS handoff (if the
+  // last packet didn't cross an Ogg page boundary, a combined frame leaves muxer waiting for
+  // another input after aud_enc has already exited).
+  if (filled < target && ctx->stop_requested.load(std::memory_order_acquire)) {
+    load->valid_size = 0;
+    load->is_done = true;
+    return ESP_GMF_IO_OK;
+  }
+
   load->valid_size = static_cast<int>(filled);
-  load->is_done = done;
+  load->is_done = false;
   return ESP_GMF_IO_OK;
 }
 
