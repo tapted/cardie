@@ -5,6 +5,7 @@
 #include <cstring>
 #include <ctime>
 #include <esp_dpp.h>
+#include <esp_http_server.h>
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <esp_timer.h>
@@ -27,6 +28,7 @@
 #include "halpp/rtc/pcf85063.hpp"
 #include "halpp/system/board_power.hpp"
 #include "happy/transports/mqtt_device.hpp"
+#include "memo_store.hpp"
 
 #if __has_include("network/ssid.h")
 #include "network/ssid.h"
@@ -148,10 +150,9 @@ void render_current_ui() {
     }
     case UiPhase::NtpSynced: {
       char msg[120];
-      std::snprintf(msg, sizeof(msg),
-                    "IP: %s\nRTC: %02d:%02d:%02d\n\nReady for OTA.\nPress BOOT to return.",
-                    ip_buf[0] ? ip_buf : "-", synced_tm.tm_hour, synced_tm.tm_min,
-                    synced_tm.tm_sec);
+      std::snprintf(
+          msg, sizeof(msg), "IP: %s\nRTC: %02d:%02d:%02d\n\nReady for OTA.\nPress BOOT to return.",
+          ip_buf[0] ? ip_buf : "-", synced_tm.tm_hour, synced_tm.tm_min, synced_tm.tm_sec);
       render_status_card("NTP Synced", msg, 0xFFE600);
       break;
     }
@@ -166,7 +167,9 @@ void render_current_ui() {
       .log_error(TAG, "refresh_async failed");
 }
 
-void render_ui_on_main_loop(void*) { render_current_ui(); }
+void render_ui_on_main_loop(void*) {
+  render_current_ui();
+}
 
 void on_ntp_synced(struct timeval* tv, void* /*ctx*/) {
   if (!tv || !g_services) return;
@@ -256,99 +259,109 @@ void on_wifi_got_ip(const esp_netif_ip_info_t& ip_info, void* /*ctx*/) {
   g_services->ntp.start();
 
   if (!g_services->http_logger_started) {
-    if (auto server = install_network_logger_routes(nullptr); !server) {
-      server.strip().log_error(TAG, "Failed to start network logger HTTP");
-    } else {
-      g_services->http_logger_started = true;
+      httpd_config_t httpd_cfg = HTTPD_DEFAULT_CONFIG();
+      httpd_cfg.max_open_sockets = 7;
+      httpd_cfg.lru_purge_enable = true;
+      httpd_cfg.uri_match_fn = httpd_uri_match_wildcard;
+
+      httpd_handle_t server = nullptr;
+      if (EspError err = httpd_start(&server, &httpd_cfg)) {
+        err.log(TAG, "Failed to start HTTP server");
+      } else {
+        g_services->http_logger_started = true;
+        install_network_logger_routes(server).strip().log_error(
+            TAG, "Failed to install network logger HTTP routes");
+        memo_store::install_http_routes(server).log_error(TAG,
+                                                          "Failed to install memo HTTP routes");
+      }
     }
-  }
 
 #ifdef CARDIE_MQTT_URI
-  if (!g_services->mqtt_started) {
-    esp_mqtt_client_config_t mqtt_cfg = {};
-    mqtt_cfg.broker.address.uri = CARDIE_MQTT_URI;
-    mqtt_cfg.outbox.limit = 8192;
+    if (!g_services->mqtt_started) {
+      esp_mqtt_client_config_t mqtt_cfg = {};
+      mqtt_cfg.broker.address.uri = CARDIE_MQTT_URI;
+      mqtt_cfg.outbox.limit = 8192;
 #ifdef CARDIE_MQTT_USER
-    mqtt_cfg.credentials.username = CARDIE_MQTT_USER;
+      mqtt_cfg.credentials.username = CARDIE_MQTT_USER;
 #endif
 #ifdef CARDIE_MQTT_PASS
-    mqtt_cfg.credentials.authentication.password = CARDIE_MQTT_PASS;
+      mqtt_cfg.credentials.authentication.password = CARDIE_MQTT_PASS;
 #endif
-    if (cardie_device.begin(mqtt_cfg).log_error(TAG, "Failed to start HAPPY MQTT client")) {
-      g_services->mqtt_started = true;
+      if (cardie_device.begin(mqtt_cfg).log_error(TAG, "Failed to start HAPPY MQTT client")) {
+        g_services->mqtt_started = true;
+      }
     }
-  }
 #else
-  ESP_LOGI(TAG, "No src/network/mqtt_config.h defined; running Wi-Fi + NTP + HTTP log mode");
+    ESP_LOGI(TAG, "No src/network/mqtt_config.h defined; running Wi-Fi + NTP + HTTP log mode");
 #endif
 
-  main_loop.push_func(&render_ui_on_main_loop, nullptr);
-}
-
-void on_wifi_disconnected(void* /*ctx*/) {
-  if (!g_services) return;
-  g_services->connected.store(false, std::memory_order_release);
-  portENTER_CRITICAL(&g_services->mux);
-  g_services->ip_str[0] = '\0';
-  portEXIT_CRITICAL(&g_services->mux);
-}
-
-void finish_overlay_on_main_loop(void*) {
-  if (!g_overlay) return;
-  auto on_done = g_overlay->on_done;
-  void* on_done_ctx = g_overlay->on_done_ctx;
-
-  halpp::BoardPower::set_status_led(false);
-  g_overlay->boot_btn.reset();
-  // `task` has already stopped (inflight_count == 0), so destroying `g_overlay` is immediate.
-  g_overlay.reset();
-
-  halpp::default_display().wait_for_commit();
-  if (on_done) on_done(on_done_ctx);
-}
-
-void on_overlay_stop(MainLoopTask<WifiOverlay>& /*task*/) {
-  main_loop.push_func(&finish_overlay_on_main_loop, nullptr);
-}
-
-std::optional<uint32_t> on_overlay_step(MainLoopTask<WifiOverlay>& task) {
-  WifiOverlay* ov = task.data();
-  if (!ov || ov->stopping) return std::nullopt;
-
-  if (esp_timer_get_time() >= ov->idle_deadline_us) {
-    ESP_LOGI(TAG, "Wi-Fi/OTA idle timeout; returning to menu");
-    ov->stopping = true;
-    return std::nullopt;
+    main_loop.push_func(&render_ui_on_main_loop, nullptr);
   }
 
-  ov->led_state = !ov->led_state;
-  halpp::BoardPower::set_status_led(ov->led_state);
-  return kLedToggleMs;
-}
+  void on_wifi_disconnected(void* /*ctx*/) {
+    if (!g_services) return;
+    g_services->connected.store(false, std::memory_order_release);
+    portENTER_CRITICAL(&g_services->mux);
+    g_services->ip_str[0] = '\0';
+    portEXIT_CRITICAL(&g_services->mux);
+  }
 
-void on_boot_edge_main_loop(void* arg) {
-  if (!g_overlay || g_overlay->stopping) return;
-  const bool level = (arg != nullptr);
-  if (level) {
-    // Button released (HIGH).
-    if (g_overlay->exit_on_release) {
-      ESP_LOGI(TAG, "BOOT released; returning from Wi-Fi / OTA screen");
-      g_overlay->stopping = true;
-      g_overlay->task.politely_request_stop();
+  void finish_overlay_on_main_loop(void*) {
+    if (!g_overlay) return;
+    auto on_done = g_overlay->on_done;
+    void* on_done_ctx = g_overlay->on_done_ctx;
+
+    halpp::BoardPower::set_status_led(false);
+    g_overlay->boot_btn.reset();
+    // `task` has already stopped (inflight_count == 0), so destroying `g_overlay` is immediate.
+    g_overlay.reset();
+
+    halpp::default_display().wait_for_commit();
+    if (on_done) on_done(on_done_ctx);
+  }
+
+  void on_overlay_stop(MainLoopTask<WifiOverlay>& /*task*/) {
+    main_loop.push_func(&finish_overlay_on_main_loop, nullptr);
+  }
+
+  std::optional<uint32_t> on_overlay_step(MainLoopTask<WifiOverlay> & task) {
+    WifiOverlay* ov = task.data();
+    if (!ov || ov->stopping) return std::nullopt;
+
+    if (esp_timer_get_time() >= ov->idle_deadline_us) {
+      ESP_LOGI(TAG, "Wi-Fi/OTA idle timeout; returning to menu");
+      ov->stopping = true;
+      return std::nullopt;
+    }
+
+    ov->led_state = !ov->led_state;
+    halpp::BoardPower::set_status_led(ov->led_state);
+    return kLedToggleMs;
+  }
+
+  void on_boot_edge_main_loop(void* arg) {
+    if (!g_overlay || g_overlay->stopping) return;
+    const bool level = (arg != nullptr);
+    if (level) {
+      // Button released (HIGH).
+      if (g_overlay->exit_on_release) {
+        ESP_LOGI(TAG, "BOOT released; returning from Wi-Fi / OTA screen");
+        g_overlay->stopping = true;
+        g_overlay->task.politely_request_stop();
+      } else {
+        g_overlay->boot_released = true;
+      }
     } else {
-      g_overlay->boot_released = true;
-    }
-  } else {
-    // Button pressed (LOW).
-    if (g_overlay->boot_released) {
-      g_overlay->exit_on_release = true;
+      // Button pressed (LOW).
+      if (g_overlay->boot_released) {
+        g_overlay->exit_on_release = true;
+      }
     }
   }
-}
 
-void on_boot_changed_timer(bool level, void* /*ctx*/) {
-  main_loop.push_func(&on_boot_edge_main_loop, level ? reinterpret_cast<void*>(1) : nullptr);
-}
+  void on_boot_changed_timer(bool level, void* /*ctx*/) {
+    main_loop.push_func(&on_boot_edge_main_loop, level ? reinterpret_cast<void*>(1) : nullptr);
+  }
 
 }  // namespace
 
