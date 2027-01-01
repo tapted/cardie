@@ -62,28 +62,58 @@ void on_set_tts_mode(const lvly::EpdMenuItem& item, void* ctx) {
 }
 
 constexpr std::array<lvly::EpdMenuItem, 4> kVolumeItems = {{
-    {.label = "50%", .on_item_activate = &on_set_volume, .format_label = &format_volume_item, .tag = 50},
-    {.label = "75%", .on_item_activate = &on_set_volume, .format_label = &format_volume_item, .tag = 75},
-    {.label = "90%", .on_item_activate = &on_set_volume, .format_label = &format_volume_item, .tag = 90},
-    {.label = "100%", .on_item_activate = &on_set_volume, .format_label = &format_volume_item, .tag = 100},
+    {
+        .label = "50%",
+        .on_item_activate = &on_set_volume,
+        .format_label = &format_volume_item,
+        .tag = 50,
+    },
+    {
+        .label = "75%",
+        .on_item_activate = &on_set_volume,
+        .format_label = &format_volume_item,
+        .tag = 75,
+    },
+    {
+        .label = "90%",
+        .on_item_activate = &on_set_volume,
+        .format_label = &format_volume_item,
+        .tag = 90,
+    },
+    {
+        .label = "100%",
+        .on_item_activate = &on_set_volume,
+        .format_label = &format_volume_item,
+        .tag = 100,
+    },
 }};
 
 }  // namespace
 
 const std::array<lvly::EpdMenuItem, 4> kAudioMenuItems = {{
-    {.label = "Volume", .format_label = &format_volume_parent, .submenu = kVolumeItems},
-    {.label = "Speak Daytime",
-     .on_item_activate = &on_set_tts_mode,
-     .format_label = &format_tts_item,
-     .tag = static_cast<int32_t>(TtsMode::Daytime)},
-    {.label = "Speak Always",
-     .on_item_activate = &on_set_tts_mode,
-     .format_label = &format_tts_item,
-     .tag = static_cast<int32_t>(TtsMode::Always)},
-    {.label = "Speak Never",
-     .on_item_activate = &on_set_tts_mode,
-     .format_label = &format_tts_item,
-     .tag = static_cast<int32_t>(TtsMode::Never)},
+    {
+        .label = "Volume",
+        .format_label = &format_volume_parent,
+        .submenu = kVolumeItems,
+    },
+    {
+        .label = "Speak to 7pm",
+        .on_item_activate = &on_set_tts_mode,
+        .format_label = &format_tts_item,
+        .tag = static_cast<int32_t>(TtsMode::Daytime),
+    },
+    {
+        .label = "Speak Always",
+        .on_item_activate = &on_set_tts_mode,
+        .format_label = &format_tts_item,
+        .tag = static_cast<int32_t>(TtsMode::Always),
+    },
+    {
+        .label = "Speak Never",
+        .on_item_activate = &on_set_tts_mode,
+        .format_label = &format_tts_item,
+        .tag = static_cast<int32_t>(TtsMode::Never),
+    },
 }};
 
 }  // namespace cardie::settings

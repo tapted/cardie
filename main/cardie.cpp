@@ -146,6 +146,16 @@ extern "C" void app_main(void) {
   const halpp::WakeSource wake = halpp::BoardPower::wakeup_source();
   ++s_wake_count;
 
+  // On cold boots (including esptool flash resets), explicitly cut switched peripheral rails
+  // (EPD3V3_EN and PA_EN) and release any gpio_hold_en() left active if the previous session
+  // was interrupted mid-refresh or mid-audio. Power-cycling ES8311 and JD79660AA prevents a
+  // wedged codec from holding I2C SDA LOW or a mid-waveform EPD from timing out BUSY_N.
+  if (wake == halpp::WakeSource::ColdBoot) {
+    halpp::BoardPower::set_epd_power(false);
+    halpp::BoardPower::set_audio_power(false);
+    vTaskDelay(pdMS_TO_TICKS(50) + 1);
+  }
+
   // Enable DFS + automatic light sleep so the ~17-20 s e-Paper refresh wait runs at ~1 mA on
   // battery. CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y holds ESP_PM_NO_LIGHT_SLEEP whenever a USB
   // host is sending SOFs, and a 1 s boot window ensures Windows finishes USB re-enumeration after
