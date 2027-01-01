@@ -53,11 +53,16 @@ void format_spoken_label(const char* label, char* out, size_t out_size) {
   }
 }
 
-void on_exit_item(void* ctx) { static_cast<MenuContext*>(ctx)->exited = true; }
+void on_exit_item(void* ctx) {
+  static_cast<MenuContext*>(ctx)->exited = true;
+}
+
+void on_voice_memo_done(void* ctx) {
+  static_cast<MenuContext*>(ctx)->finish_submode("Menu. Voice Memo.");
+}
 
 void launch_voice_memo(MenuContext& state) {
-  cardie::run_voice_memo_mode(*state.speech);
-  state.finish_submode("Menu. Voice Memo.");
+  cardie::start_voice_memo_mode(*state.speech, &on_voice_memo_done, &state);
 }
 
 void on_voice_memo(void* ctx) {
@@ -354,8 +359,7 @@ class MenuController {
 
     auto update_delay = [&](int64_t due_us) {
       const int64_t rem_us = due_us - now_us;
-      const uint32_t rem_ms =
-          (rem_us <= 0) ? 1U : static_cast<uint32_t>((rem_us + 999LL) / 1000LL);
+      const uint32_t rem_ms = (rem_us <= 0) ? 1U : static_cast<uint32_t>((rem_us + 999LL) / 1000LL);
       next_delay_ms = std::min(next_delay_ms, rem_ms);
     };
 
