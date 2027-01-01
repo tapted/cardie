@@ -669,22 +669,23 @@ class VoiceMemoController {
 
  private:
   enum class Mode : uint8_t { Menu = 0, Recording, Playing };
+  enum class PendingAction : uint8_t { None = 0, Record, Play };
 
   struct OlderPage {
     std::array<lvly::EpdMenuItem, kOlderPageSlots> items{};
     size_t count = 0;
   };
 
-  static void on_memo_back(void* ctx) {
-    static_cast<VoiceMemoController*>(ctx)->request_exit();
-  }
+  static void on_memo_back(void* ctx) { static_cast<VoiceMemoController*>(ctx)->request_exit(); }
 
   static void on_record_new(void* ctx) {
-    static_cast<VoiceMemoController*>(ctx)->begin_recording();
+    static_cast<VoiceMemoController*>(ctx)->pending_action_ = PendingAction::Record;
   }
 
   static void on_play_memo(const lvly::EpdMenuItem& item, void* ctx) {
-    static_cast<VoiceMemoController*>(ctx)->begin_playback(static_cast<size_t>(item.tag));
+    auto* self = static_cast<VoiceMemoController*>(ctx);
+    self->pending_action_ = PendingAction::Play;
+    self->pending_play_index_ = static_cast<size_t>(item.tag);
   }
 
   void rebuild_menu(size_t select_index) {
@@ -712,11 +713,10 @@ class VoiceMemoController {
 
       const size_t first_older = kRootMemoSlots - 1U;
       const size_t rem_total = memos_.size() - first_older;
-      const size_t page_count =
-          (rem_total <= kOlderPageSlots)
-              ? 1U
-              : (1U + (rem_total - kOlderPageSlots + (kOlderPageSlots - 2U)) /
-                          (kOlderPageSlots - 1U));
+      const size_t page_count = (rem_total <= kOlderPageSlots)
+                                    ? 1U
+                                    : (1U + (rem_total - kOlderPageSlots + (kOlderPageSlots - 2U)) /
+                                                (kOlderPageSlots - 1U));
       // Pre-size so older_pages_ never reallocates while linking submenu spans.
       older_pages_.resize(page_count);
 
@@ -746,8 +746,8 @@ class VoiceMemoController {
 
       root_items_[root_count++] = {
           .label = "Older...",
-          .submenu =
-              std::span<const lvly::EpdMenuItem>(older_pages_[0].items.data(), older_pages_[0].count),
+          .submenu = std::span<const lvly::EpdMenuItem>(older_pages_[0].items.data(),
+                                                        older_pages_[0].count),
       };
     }
 
@@ -849,13 +849,10 @@ class VoiceMemoController {
 
   void begin_playback(size_t memo_index) {
     if (memo_index >= memos_.size() || !storage_mount_) return;
-    pending_refresh_ = false;
-    halpp::default_display().wait_for_commit();
     speech_.release_audio();
 
-    auto res =
-        start_play_session(memos_[memo_index], &VoiceMemoController::on_play_finished_trampoline,
-                           this);
+    auto res = start_play_session(memos_[memo_index],
+                                  &VoiceMemoController::on_play_finished_trampoline, this);
     if (!res) {
       res.strip().log_error(TAG, "start_play_session failed");
       speech_.speak_blocking("Playback failed.", volume_pct_).log_error(TAG, "speak play fail");
@@ -936,6 +933,7 @@ class VoiceMemoController {
       if (long_triggered_) {
         long_triggered_ = false;
         speech_.cancel_and_wait();
+        pending_action_ = PendingAction::None;
         lvly::EpdMenuActionResult res = lvly::EpdMenuActionResult::None;
         char new_label[32] = {};
         char new_title[32] = {};
@@ -945,8 +943,14 @@ class VoiceMemoController {
           std::snprintf(new_label, sizeof(new_label), "%s", menu_.current_label());
           std::snprintf(new_title, sizeof(new_title), "%s", menu_.current_title());
         }
-        if (res == lvly::EpdMenuActionResult::EnteredSubmenu ||
-            res == lvly::EpdMenuActionResult::NavigatedBack) {
+        if (pending_action_ == PendingAction::Record) {
+          pending_action_ = PendingAction::None;
+          begin_recording();
+        } else if (pending_action_ == PendingAction::Play) {
+          pending_action_ = PendingAction::None;
+          begin_playback(pending_play_index_);
+        } else if (res == lvly::EpdMenuActionResult::EnteredSubmenu ||
+                   res == lvly::EpdMenuActionResult::NavigatedBack) {
           char phrase[72];
           std::snprintf(phrase, sizeof(phrase), "%s. %s.", new_title, new_label);
           halpp::speak_async(speech_, phrase, volume_pct_).log_error(TAG, "speak memo submenu");
@@ -1021,8 +1025,7 @@ class VoiceMemoController {
 
     auto update_delay = [&](int64_t due_us) {
       const int64_t rem_us = due_us - now_us;
-      const uint32_t rem_ms =
-          (rem_us <= 0) ? 1U : static_cast<uint32_t>((rem_us + 999LL) / 1000LL);
+      const uint32_t rem_ms = (rem_us <= 0) ? 1U : static_cast<uint32_t>((rem_us + 999LL) / 1000LL);
       next_delay_ms = std::min(next_delay_ms, rem_ms);
     };
 
@@ -1082,6 +1085,8 @@ class VoiceMemoController {
   std::optional<halpp::gpio::DebouncedInput> boot_btn_;
 
   Mode mode_ = Mode::Menu;
+  PendingAction pending_action_ = PendingAction::None;
+  size_t pending_play_index_ = 0;
   std::unique_ptr<ActiveRecordSession> rec_session_;
   std::unique_ptr<ActivePlaySession> play_session_;
 
