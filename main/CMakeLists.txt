@@ -1,11 +1,14 @@
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 file(GLOB_RECURSE DEPS_SRCS
+    ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/audio_sink.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/i2s_master.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/speaker.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/microphone.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/es8311.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/es8311_mic.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/ogg_reader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/ogg_writer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/audio/tts.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/battery/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../deps/halpp/src/halpp/display/*.cpp

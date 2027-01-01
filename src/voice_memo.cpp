@@ -2,48 +2,30 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 #include <lvgl.h>
 #include <memory>
 #include <optional>
 #include <vector>
 
-#include "decoder/esp_audio_dec_default.h"
-#include "encoder/esp_audio_enc_default.h"
-#include "encoder/impl/esp_opus_enc.h"
-#include "esp_audio_simple_dec_default.h"
-#include "esp_gmf_audio_dec.h"
-#include "esp_gmf_audio_enc.h"
-#include "esp_gmf_audio_muxer.h"
-#include "esp_gmf_element.h"
-#include "esp_gmf_pipeline.h"
-#include "esp_gmf_pool.h"
-#include "esp_gmf_port.h"
-#include "esp_gmf_rate_cvt.h"
-#include "esp_gmf_task.h"
-#include "esp_muxer.h"
-#include "espbase/esp_result.hpp"
 #include "espbase/heap_buffer.hpp"
 #include "espbase/main_loop.hpp"
 #include "espbase/main_loop_task.hpp"
-#include "espbase/pm_lock.hpp"
+#include "halpp/audio/audio_sink.hpp"
 #include "halpp/audio/es8311.hpp"
 #include "halpp/audio/es8311_mic.hpp"
+#include "halpp/audio/ogg_reader.hpp"
+#include "halpp/audio/ogg_writer.hpp"
 #include "halpp/audio/tts.hpp"
 #include "halpp/config.hpp"
 #include "halpp/display/default_display.hpp"
 #include "halpp/display/display.hpp"
 #include "halpp/gpio/debounced_input.hpp"
 #include "halpp/system/board_power.hpp"
-#include "impl/ogg_muxer.h"
 #include "lvly/composite/epd_menu.h"
 #include "lvly/screen.h"
 #include "memo_store.hpp"
@@ -54,21 +36,10 @@ static constexpr char TAG[] = "cardie::memo";
 namespace cardie {
 namespace {
 
-constexpr uint32_t kSampleRate = halpp::config::Audio::SAMPLE_RATE;  // 24000 Hz mono 16-bit
-constexpr uint32_t kBytesPerSecond = kSampleRate * sizeof(int16_t);
-constexpr uint32_t kMaxRecordSeconds = 60;
-constexpr size_t kMaxRecordPcmBytes = static_cast<size_t>(kBytesPerSecond) * kMaxRecordSeconds;
-
-// Valid Opus bitrate range at 24 kHz in esp_opus_enc is [40000, 384000] bps.
-// At 40 kbps VBR, 60 s of Ogg Opus uses ~300 KiB of temporary PSRAM before saving to LittleFS.
+constexpr uint32_t kMaxRecordMs = 60000;
 constexpr int kOpusBitrateBps = 40000;
-constexpr size_t kInitialOggReserveBytes = 32 * 1024;
 constexpr size_t kMaxOggBytes = 512 * 1024;
-
-// Prebuilt libopus inside esp_audio_codec uses stack alloca; give the GMF task generous headroom.
-constexpr int kGmfTaskStackBytes = 40 * 1024;
-constexpr int kGmfTaskPrio = 5;
-constexpr uint32_t kAudioRailSettleMs = 15;
+constexpr uint32_t kPsramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
 // 200x200 e-Paper fits 6 rows @ 22 px:
 //   - Root Voice Memo: Back + Record New + up to 4 memo slots (or 3 newest + "Older...")
@@ -81,516 +52,6 @@ constexpr uint32_t kLongPressMs = 650;
 constexpr uint32_t kRefreshDelayMs = 500;
 constexpr uint32_t kIdleTimeoutMs = 60000;
 constexpr uint32_t kRecordBlinkMs = 250;
-constexpr uint32_t kPsramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-
-EspResult<> ensure_gmf_codecs_registered() {
-  static bool registered = false;
-  if (registered) return ESP_OK;
-
-  if (esp_audio_err_t err = esp_audio_enc_register_default(); err != ESP_AUDIO_ERR_OK) {
-    ESP_LOGE(TAG, "esp_audio_enc_register_default failed: %d", static_cast<int>(err));
-    return ESP_FAIL;
-  }
-  if (esp_audio_err_t err = esp_audio_dec_register_default(); err != ESP_AUDIO_ERR_OK) {
-    ESP_LOGE(TAG, "esp_audio_dec_register_default failed: %d", static_cast<int>(err));
-    return ESP_FAIL;
-  }
-  if (esp_audio_err_t err = esp_audio_simple_dec_register_default(); err != ESP_AUDIO_ERR_OK) {
-    ESP_LOGE(TAG, "esp_audio_simple_dec_register_default failed: %d", static_cast<int>(err));
-    return ESP_FAIL;
-  }
-  if (esp_muxer_err_t err = ogg_muxer_register(); err != ESP_MUXER_ERR_OK) {
-    ESP_LOGE(TAG, "ogg_muxer_register failed: %d", static_cast<int>(err));
-    return ESP_FAIL;
-  }
-
-  registered = true;
-  return ESP_OK;
-}
-
-struct PipelineNotifyState {
-  void (*on_done)(void*) = nullptr;
-  void* ctx = nullptr;
-  std::atomic<bool> failed{false};
-  std::atomic<bool> notified{false};
-};
-
-esp_gmf_err_t pipeline_event_cb(esp_gmf_event_pkt_t* event, void* ctx) {
-  if (!event || !ctx) return ESP_GMF_ERR_OK;
-  auto* st = static_cast<PipelineNotifyState*>(ctx);
-  if (event->type == ESP_GMF_EVT_TYPE_CHANGE_STATE) {
-    const auto state = static_cast<esp_gmf_event_state_t>(event->sub);
-    if (state == ESP_GMF_EVENT_STATE_ERROR) {
-      ESP_LOGE(TAG, "GMF pipeline error event");
-      st->failed.store(true, std::memory_order_release);
-      if (!st->notified.exchange(true, std::memory_order_acq_rel) && st->on_done) {
-        main_loop.push_func(st->on_done, st->ctx);
-      }
-    } else if (state == ESP_GMF_EVENT_STATE_FINISHED || state == ESP_GMF_EVENT_STATE_STOPPED) {
-      if (!st->notified.exchange(true, std::memory_order_acq_rel) && st->on_done) {
-        main_loop.push_func(st->on_done, st->ctx);
-      }
-    }
-  }
-  return ESP_GMF_ERR_OK;
-}
-
-esp_gmf_err_io_t noop_port_acquire(void* /*handle*/, esp_gmf_payload_t* /*load*/,
-                                   uint32_t /*wanted_size*/, int /*wait_ticks*/) {
-  return ESP_GMF_IO_OK;
-}
-
-esp_gmf_err_io_t noop_port_release(void* /*handle*/, esp_gmf_payload_t* /*load*/,
-                                   int /*wait_ticks*/) {
-  return ESP_GMF_IO_OK;
-}
-
-// ============================================================================
-// GMF Record Pipeline: Es8311Mic -> aud_enc (OPUS) -> aud_muxer (OGG) -> PSRAM
-// ============================================================================
-
-struct RecordIoCtx {
-  halpp::Es8311Mic* mic = nullptr;
-  HeapBuffer<uint8_t>* out_ogg = nullptr;
-  size_t ogg_len = 0;
-  std::atomic<bool> stop_requested{false};
-  std::atomic<size_t> pcm_bytes_read{0};
-  std::atomic<bool> oom_error{false};
-};
-
-esp_gmf_err_io_t record_in_acquire(void* handle, esp_gmf_payload_t* load, uint32_t wanted_size,
-                                   int /*wait_ticks*/) {
-  auto* ctx = static_cast<RecordIoCtx*>(handle);
-  if (!ctx || !ctx->mic || !load || !load->buf) return ESP_GMF_IO_FAIL;
-
-  const size_t already = ctx->pcm_bytes_read.load(std::memory_order_relaxed);
-  if (ctx->stop_requested.load(std::memory_order_acquire) || already >= kMaxRecordPcmBytes) {
-    load->valid_size = 0;
-    load->is_done = true;
-    return ESP_GMF_IO_OK;
-  }
-
-  const size_t remaining = kMaxRecordPcmBytes - already;
-  const size_t target = std::min<size_t>(wanted_size, remaining);
-  size_t filled = 0;
-
-  while (filled < target) {
-    if (ctx->stop_requested.load(std::memory_order_acquire)) {
-      break;
-    }
-    auto res = ctx->mic->read(load->buf + filled, target - filled, /*timeout_ms=*/60);
-    if (!res) {
-      ESP_LOGE(TAG, "Mic read error: %s", esp_err_to_name(res.error()));
-      return ESP_GMF_IO_FAIL;
-    }
-    filled += *res;
-  }
-
-  const size_t total = already + filled;
-  ctx->pcm_bytes_read.store(total, std::memory_order_release);
-
-  // Never combine valid_size > 0 with is_done = true: esp_gmf_audio_muxer only flushes and closes
-  // the Ogg muxer reliably on an explicit {valid_size = 0, is_done = true} EOS handoff.
-  if (filled < target && ctx->stop_requested.load(std::memory_order_acquire)) {
-    load->valid_size = 0;
-    load->is_done = true;
-    return ESP_GMF_IO_OK;
-  }
-
-  load->valid_size = static_cast<int>(filled);
-  load->is_done = false;
-  return ESP_GMF_IO_OK;
-}
-
-esp_gmf_err_io_t record_out_release(void* handle, esp_gmf_payload_t* load, int /*wait_ticks*/) {
-  auto* ctx = static_cast<RecordIoCtx*>(handle);
-  if (!ctx || !ctx->out_ogg || !load) return ESP_GMF_IO_FAIL;
-  if (load->valid_size > 0 && load->buf) {
-    const size_t chunk = static_cast<size_t>(load->valid_size);
-    const size_t needed = ctx->ogg_len + chunk;
-    if (needed > kMaxOggBytes) {
-      ESP_LOGE(TAG, "PSRAM Ogg buffer limit exceeded at %zu bytes", ctx->ogg_len);
-      ctx->oom_error.store(true, std::memory_order_release);
-      ctx->stop_requested.store(true, std::memory_order_release);
-      return ESP_GMF_IO_FAIL;
-    }
-    if (needed > ctx->out_ogg->size()) {
-      size_t new_cap = ctx->out_ogg->empty() ? kInitialOggReserveBytes : ctx->out_ogg->size();
-      while (new_cap < needed) {
-        new_cap = std::min(new_cap * 2, kMaxOggBytes);
-      }
-      if (!ctx->out_ogg->reallocate(new_cap, kPsramCaps)) {
-        ESP_LOGE(TAG, "PSRAM Ogg realloc failed at %zu bytes", new_cap);
-        ctx->oom_error.store(true, std::memory_order_release);
-        ctx->stop_requested.store(true, std::memory_order_release);
-        return ESP_GMF_IO_FAIL;
-      }
-    }
-    std::memcpy(ctx->out_ogg->data() + ctx->ogg_len, load->buf, chunk);
-    ctx->ogg_len = needed;
-  }
-  return ESP_GMF_IO_OK;
-}
-
-struct ActiveRecordSession {
-  ScopedPmLock pm_cpu{PmLock::CpuFreqMax};
-  ScopedPmLock pm_ls{PmLock::NoLightSleep};
-  halpp::Es8311Mic mic;
-  HeapBuffer<uint8_t> ogg_buf;
-  RecordIoCtx io_ctx{};
-  PipelineNotifyState notify{};
-  esp_gmf_pool_handle_t pool = nullptr;
-  esp_gmf_pipeline_handle_t pipe = nullptr;
-  esp_gmf_task_handle_t task = nullptr;
-  bool audio_powered = false;
-  bool led_on = true;
-  bool stopped_by_user = false;
-
-  ~ActiveRecordSession() { teardown(); }
-
-  void teardown() {
-    if (pipe) {
-      esp_gmf_pipeline_stop(pipe);
-      esp_gmf_pipeline_destroy(pipe);
-      pipe = nullptr;
-    }
-    if (task) {
-      esp_gmf_task_deinit(task);
-      task = nullptr;
-    }
-    if (pool) {
-      esp_gmf_pool_deinit(pool);
-      pool = nullptr;
-    }
-    mic.end_rx(/*powerdown=*/true).log_error(TAG, "mic end_rx");
-    if (audio_powered) {
-      halpp::BoardPower::set_audio_power(false);
-      audio_powered = false;
-    }
-    halpp::BoardPower::set_status_led(false);
-  }
-};
-
-EspResult<std::unique_ptr<ActiveRecordSession>> start_record_session(void (*on_done)(void*),
-                                                                     void* on_done_ctx) {
-  if (EspError err = ensure_gmf_codecs_registered()) return err;
-
-  auto sess = std::make_unique<ActiveRecordSession>();
-  if (!sess->ogg_buf.allocate(kInitialOggReserveBytes, kPsramCaps)) {
-    ESP_LOGE(TAG, "Failed to reserve %zu B PSRAM for recording", kInitialOggReserveBytes);
-    return ESP_ERR_NO_MEM;
-  }
-
-  halpp::BoardPower::set_audio_power(true);
-  sess->audio_powered = true;
-  vTaskDelay(pdMS_TO_TICKS(kAudioRailSettleMs));
-
-  if (EspError err = sess->mic.start_rx()) {
-    return err.log(TAG, "Es8311Mic start_rx failed");
-  }
-
-  sess->io_ctx.mic = &sess->mic;
-  sess->io_ctx.out_ogg = &sess->ogg_buf;
-  sess->notify.on_done = on_done;
-  sess->notify.ctx = on_done_ctx;
-
-  if (esp_gmf_pool_init(&sess->pool) != ESP_GMF_ERR_OK) return ESP_ERR_NO_MEM;
-
-  esp_opus_enc_config_t opus_cfg = {
-      .sample_rate = static_cast<int>(kSampleRate),
-      .channel = 1,
-      .bits_per_sample = 16,
-      .bitrate = kOpusBitrateBps,
-      .frame_duration = ESP_OPUS_ENC_FRAME_DURATION_20_MS,
-      .application_mode = ESP_OPUS_ENC_APPLICATION_VOIP,
-      .complexity = 1,
-      .enable_fec = false,
-      .enable_dtx = false,
-      .enable_vbr = true,
-  };
-  esp_audio_enc_config_t enc_cfg = {
-      .type = ESP_AUDIO_TYPE_OPUS,
-      .cfg = &opus_cfg,
-      .cfg_sz = sizeof(opus_cfg),
-  };
-  esp_gmf_element_handle_t enc_proto = nullptr;
-  if (esp_gmf_audio_enc_init(&enc_cfg, &enc_proto) != ESP_GMF_ERR_OK ||
-      esp_gmf_pool_register_element(sess->pool, enc_proto, nullptr) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to register GMF aud_enc");
-    return ESP_FAIL;
-  }
-
-  esp_gmf_audio_muxer_cfg_t mux_cfg = {
-      .muxer_type = ESP_MUXER_TYPE_OGG,
-      .codec = ESP_MUXER_ADEC_OPUS,
-      .output_type = ESP_GMF_AUDIO_MUXER_OUTPUT_STREAMING,
-      .slice_duration = 0,
-      .url_pattern = nullptr,
-      .url_ctx = nullptr,
-      .get_codec_spec_info_cb = nullptr,
-      .get_codec_spec_info_ctx = nullptr,
-  };
-  esp_gmf_element_handle_t mux_proto = nullptr;
-  if (esp_gmf_audio_muxer_init(&mux_cfg, &mux_proto) != ESP_GMF_ERR_OK ||
-      esp_gmf_pool_register_element(sess->pool, mux_proto, nullptr) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to register GMF aud_muxer");
-    return ESP_FAIL;
-  }
-
-  const char* elements[] = {"aud_enc", "aud_muxer"};
-  if (esp_gmf_pool_new_pipeline(sess->pool, nullptr, elements, 2, nullptr, &sess->pipe) !=
-      ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to create record GMF pipeline");
-    return ESP_FAIL;
-  }
-
-  esp_gmf_element_handle_t head_el = nullptr;
-  esp_gmf_element_handle_t tail_el = nullptr;
-  esp_gmf_pipeline_get_el_by_name(sess->pipe, "aud_enc", &head_el);
-  esp_gmf_pipeline_get_el_by_name(sess->pipe, "aud_muxer", &tail_el);
-  if (!head_el || !tail_el) return ESP_FAIL;
-
-  auto* in_port = static_cast<esp_gmf_port_handle_t>(NEW_ESP_GMF_PORT_IN_BYTE(
-      reinterpret_cast<void*>(&record_in_acquire), reinterpret_cast<void*>(&noop_port_release),
-      nullptr, &sess->io_ctx, 960, ESP_GMF_MAX_DELAY));
-  auto* out_port = static_cast<esp_gmf_port_handle_t>(NEW_ESP_GMF_PORT_OUT_BYTE(
-      reinterpret_cast<void*>(&noop_port_acquire), reinterpret_cast<void*>(&record_out_release),
-      nullptr, &sess->io_ctx, 1024, ESP_GMF_MAX_DELAY));
-  if (!in_port || !out_port ||
-      esp_gmf_element_register_in_port(head_el, in_port) != ESP_GMF_ERR_OK ||
-      esp_gmf_element_register_out_port(tail_el, out_port) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to register record ports");
-    return ESP_FAIL;
-  }
-
-  esp_gmf_task_cfg_t task_cfg = DEFAULT_ESP_GMF_TASK_CONFIG();
-  task_cfg.thread.stack = kGmfTaskStackBytes;
-  task_cfg.thread.prio = kGmfTaskPrio;
-  task_cfg.thread.core = 0;
-  task_cfg.thread.stack_in_ext = false;
-  task_cfg.name = "gmf_rec";
-  if (esp_gmf_task_init(&task_cfg, &sess->task) != ESP_GMF_ERR_OK ||
-      esp_gmf_pipeline_bind_task(sess->pipe, sess->task) != ESP_GMF_ERR_OK ||
-      esp_gmf_pipeline_set_event(sess->pipe, &pipeline_event_cb, &sess->notify) != ESP_GMF_ERR_OK ||
-      esp_gmf_pipeline_loading_jobs(sess->pipe) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to initialize GMF record task/pipeline");
-    return ESP_FAIL;
-  }
-
-  esp_gmf_info_sound_t snd_info = {
-      .format_id = ESP_AUDIO_TYPE_OPUS,
-      .sample_rates = static_cast<int>(kSampleRate),
-      .bitrate = kOpusBitrateBps,
-      .channels = 1,
-      .bits = 16,
-  };
-  esp_gmf_pipeline_report_info(sess->pipe, ESP_GMF_INFO_SOUND, &snd_info, sizeof(snd_info));
-
-  ESP_LOGI(TAG, "Starting voice memo recording (max %lu s, 24 kHz mono Ogg Opus @ %d bps)...",
-           static_cast<unsigned long>(kMaxRecordSeconds), kOpusBitrateBps);
-  halpp::BoardPower::set_status_led(true);
-  if (esp_gmf_pipeline_run(sess->pipe) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "esp_gmf_pipeline_run failed");
-    return ESP_FAIL;
-  }
-
-  return sess;
-}
-
-// ============================================================================
-// GMF Playback Pipeline: LittleFS FILE* -> aud_dec (OGG/Opus) -> aud_rate_cvt -> Es8311
-// ============================================================================
-
-struct PlaybackIoCtx {
-  FILE* file = nullptr;
-  halpp::Es8311* speaker = nullptr;
-  std::atomic<bool> stop_requested{false};
-  std::atomic<size_t> pcm_bytes_written{0};
-};
-
-esp_gmf_err_io_t play_in_acquire(void* handle, esp_gmf_payload_t* load, uint32_t wanted_size,
-                                 int /*wait_ticks*/) {
-  auto* ctx = static_cast<PlaybackIoCtx*>(handle);
-  if (!ctx || !ctx->file || !load || !load->buf) return ESP_GMF_IO_FAIL;
-
-  if (ctx->stop_requested.load(std::memory_order_acquire)) {
-    load->valid_size = 0;
-    load->is_done = true;
-    return ESP_GMF_IO_OK;
-  }
-
-  const size_t n = std::fread(load->buf, 1, wanted_size, ctx->file);
-  load->valid_size = static_cast<int>(n);
-  load->is_done = (n < wanted_size);
-  return ESP_GMF_IO_OK;
-}
-
-esp_gmf_err_io_t play_out_release(void* handle, esp_gmf_payload_t* load, int /*wait_ticks*/) {
-  auto* ctx = static_cast<PlaybackIoCtx*>(handle);
-  if (!ctx || !ctx->speaker || !load) return ESP_GMF_IO_FAIL;
-
-  if (ctx->stop_requested.load(std::memory_order_acquire)) {
-    return ESP_GMF_IO_OK;
-  }
-  if (load->valid_size > 0 && load->buf) {
-    auto res = ctx->speaker->write(load->buf, static_cast<size_t>(load->valid_size),
-                                   /*timeout_ms=*/500);
-    if (!res) {
-      ESP_LOGE(TAG, "Speaker write error: %s", esp_err_to_name(res.error()));
-      return ESP_GMF_IO_FAIL;
-    }
-    ctx->pcm_bytes_written.fetch_add(*res, std::memory_order_relaxed);
-  }
-  return ESP_GMF_IO_OK;
-}
-
-struct ActivePlaySession {
-  ScopedPmLock pm_cpu{PmLock::CpuFreqMax};
-  ScopedPmLock pm_ls{PmLock::NoLightSleep};
-  halpp::Es8311 speaker;
-  PlaybackIoCtx io_ctx{};
-  PipelineNotifyState notify{};
-  esp_gmf_pool_handle_t pool = nullptr;
-  esp_gmf_pipeline_handle_t pipe = nullptr;
-  esp_gmf_task_handle_t task = nullptr;
-  bool audio_powered = false;
-  bool stopped_by_user = false;
-
-  ~ActivePlaySession() { teardown(); }
-
-  void teardown() {
-    if (pipe) {
-      esp_gmf_pipeline_stop(pipe);
-      esp_gmf_pipeline_destroy(pipe);
-      pipe = nullptr;
-    }
-    if (task) {
-      esp_gmf_task_deinit(task);
-      task = nullptr;
-    }
-    if (pool) {
-      esp_gmf_pool_deinit(pool);
-      pool = nullptr;
-    }
-    if (io_ctx.file) {
-      std::fclose(io_ctx.file);
-      io_ctx.file = nullptr;
-    }
-    speaker.end_tx(/*powerdown=*/true).log_error(TAG, "speaker end_tx");
-    if (audio_powered) {
-      halpp::BoardPower::set_audio_power(false);
-      audio_powered = false;
-    }
-    halpp::BoardPower::set_status_led(false);
-  }
-};
-
-EspResult<std::unique_ptr<ActivePlaySession>> start_play_session(const memo_store::MemoEntry& memo,
-                                                                 void (*on_done)(void*),
-                                                                 void* on_done_ctx) {
-  if (EspError err = ensure_gmf_codecs_registered()) return err;
-
-  char path[64] = {};
-  if (!memo_store::build_memo_path(memo.filename, path, sizeof(path))) {
-    return ESP_ERR_INVALID_ARG;
-  }
-
-  auto sess = std::make_unique<ActivePlaySession>();
-  sess->io_ctx.file = std::fopen(path, "rb");
-  if (!sess->io_ctx.file) {
-    ESP_LOGE(TAG, "Failed to open memo file %s", path);
-    return ESP_ERR_NOT_FOUND;
-  }
-
-  halpp::BoardPower::set_audio_power(true);
-  sess->audio_powered = true;
-  vTaskDelay(pdMS_TO_TICKS(kAudioRailSettleMs));
-
-  if (EspError err = sess->speaker.start_tx()) {
-    return err.log(TAG, "Es8311 start_tx failed");
-  }
-  sess->speaker.set_hardware_volume(settings::load_volume()).log_error(TAG, "set_hardware_volume");
-
-  sess->io_ctx.speaker = &sess->speaker;
-  sess->notify.on_done = on_done;
-  sess->notify.ctx = on_done_ctx;
-
-  if (esp_gmf_pool_init(&sess->pool) != ESP_GMF_ERR_OK) return ESP_ERR_NO_MEM;
-
-  esp_audio_simple_dec_cfg_t dec_cfg = DEFAULT_ESP_GMF_AUDIO_DEC_CONFIG();
-  dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_OGG;
-  esp_gmf_element_handle_t dec_proto = nullptr;
-  if (esp_gmf_audio_dec_init(&dec_cfg, &dec_proto) != ESP_GMF_ERR_OK ||
-      esp_gmf_pool_register_element(sess->pool, dec_proto, nullptr) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to register GMF aud_dec");
-    return ESP_FAIL;
-  }
-
-  esp_ae_rate_cvt_cfg_t rate_cfg = DEFAULT_ESP_GMF_RATE_CVT_CONFIG();
-  rate_cfg.src_rate = 48000;
-  rate_cfg.dest_rate = kSampleRate;
-  rate_cfg.channel = 1;
-  rate_cfg.bits_per_sample = 16;
-  esp_gmf_element_handle_t rate_proto = nullptr;
-  if (esp_gmf_rate_cvt_init(&rate_cfg, &rate_proto) != ESP_GMF_ERR_OK ||
-      esp_gmf_pool_register_element(sess->pool, rate_proto, nullptr) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to register GMF aud_rate_cvt");
-    return ESP_FAIL;
-  }
-
-  const char* elements[] = {"aud_dec", "aud_rate_cvt"};
-  if (esp_gmf_pool_new_pipeline(sess->pool, nullptr, elements, 2, nullptr, &sess->pipe) !=
-      ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to create playback GMF pipeline");
-    return ESP_FAIL;
-  }
-
-  esp_gmf_element_handle_t head_el = nullptr;
-  esp_gmf_element_handle_t tail_el = nullptr;
-  esp_gmf_pipeline_get_el_by_name(sess->pipe, "aud_dec", &head_el);
-  esp_gmf_pipeline_get_el_by_name(sess->pipe, "aud_rate_cvt", &tail_el);
-  if (!head_el || !tail_el) return ESP_FAIL;
-
-  auto* in_port = static_cast<esp_gmf_port_handle_t>(NEW_ESP_GMF_PORT_IN_BYTE(
-      reinterpret_cast<void*>(&play_in_acquire), reinterpret_cast<void*>(&noop_port_release),
-      nullptr, &sess->io_ctx, 1024, ESP_GMF_MAX_DELAY));
-  auto* out_port = static_cast<esp_gmf_port_handle_t>(NEW_ESP_GMF_PORT_OUT_BYTE(
-      reinterpret_cast<void*>(&noop_port_acquire), reinterpret_cast<void*>(&play_out_release),
-      nullptr, &sess->io_ctx, 2048, ESP_GMF_MAX_DELAY));
-  if (!in_port || !out_port ||
-      esp_gmf_element_register_in_port(head_el, in_port) != ESP_GMF_ERR_OK ||
-      esp_gmf_element_register_out_port(tail_el, out_port) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to register playback ports");
-    return ESP_FAIL;
-  }
-
-  esp_gmf_task_cfg_t task_cfg = DEFAULT_ESP_GMF_TASK_CONFIG();
-  task_cfg.thread.stack = kGmfTaskStackBytes;
-  task_cfg.thread.prio = kGmfTaskPrio;
-  task_cfg.thread.core = 0;
-  task_cfg.thread.stack_in_ext = false;
-  task_cfg.name = "gmf_play";
-  if (esp_gmf_task_init(&task_cfg, &sess->task) != ESP_GMF_ERR_OK ||
-      esp_gmf_pipeline_bind_task(sess->pipe, sess->task) != ESP_GMF_ERR_OK ||
-      esp_gmf_pipeline_set_event(sess->pipe, &pipeline_event_cb, &sess->notify) != ESP_GMF_ERR_OK ||
-      esp_gmf_pipeline_loading_jobs(sess->pipe) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "Failed to initialize GMF playback task/pipeline");
-    return ESP_FAIL;
-  }
-
-  ESP_LOGI(TAG, "Playing %s (%s, %zu B Ogg Opus)...", memo.label, memo.filename, memo.size_bytes);
-  halpp::BoardPower::set_status_led(true);
-  if (esp_gmf_pipeline_run(sess->pipe) != ESP_GMF_ERR_OK) {
-    ESP_LOGE(TAG, "esp_gmf_pipeline_run (playback) failed");
-    return ESP_FAIL;
-  }
-
-  return sess;
-}
-
-// ============================================================================
-// Event-Driven Voice Memo Submenu on MainLoopTask + DebouncedInput
-// ============================================================================
 
 class VoiceMemoController {
  public:
@@ -598,7 +59,10 @@ class VoiceMemoController {
       : speech_(speech),
         on_done_(on_done),
         on_done_ctx_(on_done_ctx),
-        volume_pct_(settings::load_volume()) {}
+        volume_pct_(settings::load_volume()),
+        writer_(mic_),
+        play_sink_(speaker_),
+        reader_(play_sink_) {}
 
   void start() {
     if (auto mount = memo_store::StorageMount::acquire()) {
@@ -657,8 +121,15 @@ class VoiceMemoController {
 
   void cleanup_before_destroy() {
     boot_btn_.reset();
-    rec_session_.reset();
-    play_session_.reset();
+    if (writer_.is_running()) {
+      writer_.request_stop();
+      (void)writer_.wait();
+    }
+    if (reader_.is_running()) {
+      reader_.request_stop();
+      (void)reader_.wait();
+    }
+    rec_buf_.reset();
     storage_mount_.release();
     halpp::BoardPower::set_status_led(false);
     speech_.cancel_and_wait();
@@ -706,7 +177,6 @@ class VoiceMemoController {
         root_items_[root_count++] = make_memo_item(i);
       }
     } else {
-      // Root shows the 3 newest memos + "Older..." paged submenu chain.
       for (size_t i = 0; i < kRootMemoSlots - 1U; ++i) {
         root_items_[root_count++] = make_memo_item(i);
       }
@@ -717,7 +187,6 @@ class VoiceMemoController {
                                     ? 1U
                                     : (1U + (rem_total - kOlderPageSlots + (kOlderPageSlots - 2U)) /
                                                 (kOlderPageSlots - 1U));
-      // Pre-size so older_pages_ never reallocates while linking submenu spans.
       older_pages_.resize(page_count);
 
       size_t offset = first_older;
@@ -779,50 +248,48 @@ class VoiceMemoController {
         .log_error(TAG, "speak record prompt");
     speech_.release_audio();
 
-    auto res = start_record_session(&VoiceMemoController::on_record_finished_trampoline, this);
-    if (!res) {
-      res.strip().log_error(TAG, "start_record_session failed");
+    rec_led_on_ = true;
+    halpp::BoardPower::set_status_led(true);
+
+    halpp::OggWriterConfig cfg{
+        .max_duration_ms = kMaxRecordMs,
+        .bitrate_bps = kOpusBitrateBps,
+        .on_complete = &VoiceMemoController::on_record_complete_trampoline,
+        .ctx = this,
+    };
+    if (EspError err = writer_.start_to_buffer(rec_buf_, kMaxOggBytes, kPsramCaps, cfg)) {
+      err.log(TAG, "OggWriter start_to_buffer failed");
+      halpp::BoardPower::set_status_led(false);
+      rec_buf_.reset();
       speech_.speak_blocking("Recording failed.", volume_pct_).log_error(TAG, "speak record fail");
       last_activity_us_ = esp_timer_get_time();
       task_.notify();
       return;
     }
 
-    rec_session_ = std::move(*res);
     mode_ = Mode::Recording;
     task_.notify();
   }
 
-  void on_record_finished() {
-    if (!rec_session_) return;
-    auto sess = std::move(rec_session_);
+  void on_record_complete(EspResult<halpp::OggWriteStats> res) {
     mode_ = Mode::Menu;
+    halpp::BoardPower::set_status_led(false);
 
-    const bool failed = sess->notify.failed.load(std::memory_order_acquire) ||
-                        sess->io_ctx.oom_error.load(std::memory_order_acquire);
-    const size_t pcm_bytes = sess->io_ctx.pcm_bytes_read.load(std::memory_order_acquire);
-    const size_t ogg_len = sess->io_ctx.ogg_len;
-    HeapBuffer<uint8_t> ogg_buf = std::move(sess->ogg_buf);
-    const bool stopped_by_user = sess->stopped_by_user;
-    sess.reset();  // Stops pipeline, powers down mic & audio rail.
-
-    if (stopped_by_user && halpp::BoardPower::is_boot_button_pressed()) {
+    if (res && res->stopped_by_user && halpp::BoardPower::is_boot_button_pressed()) {
       ignore_next_release_ = true;
     }
 
-    if (failed || ogg_len == 0 || pcm_bytes == 0 || !storage_mount_) {
-      ESP_LOGE(TAG, "Recording failed (failed=%d, pcm=%zu B, ogg=%zu B, mounted=%d)", failed,
-               pcm_bytes, ogg_len, static_cast<bool>(storage_mount_));
+    if (!res || !storage_mount_) {
+      if (!res) res.strip().log_error(TAG, "Recording failed");
+      rec_buf_.reset();
       speech_.speak_blocking("Recording failed.", volume_pct_).log_error(TAG, "speak record fail");
     } else {
-      const uint32_t duration_ms = static_cast<uint32_t>(
-          (static_cast<uint64_t>(pcm_bytes) * 1000ULL) / static_cast<uint64_t>(kBytesPerSecond));
       ESP_LOGI(TAG, "Recorded %.2f s (%zu B PCM -> %zu B Ogg Opus, %.1fx compression)",
-               static_cast<double>(duration_ms) / 1000.0, pcm_bytes, ogg_len,
-               static_cast<double>(pcm_bytes) / static_cast<double>(ogg_len));
+               static_cast<double>(res->duration_ms) / 1000.0, res->pcm_bytes, res->ogg_bytes,
+               static_cast<double>(res->pcm_bytes) / static_cast<double>(res->ogg_bytes));
 
-      auto saved = memo_store::save_memo({ogg_buf.data(), ogg_len}, duration_ms);
-      ogg_buf.reset();  // Free temporary PSRAM buffer immediately.
+      auto saved = memo_store::save_memo({rec_buf_.data(), res->ogg_bytes}, res->duration_ms);
+      rec_buf_.reset();
 
       if (!saved) {
         saved.strip().log_error(TAG, "memo_store::save_memo failed");
@@ -849,45 +316,44 @@ class VoiceMemoController {
 
   void begin_playback(size_t memo_index) {
     if (memo_index >= memos_.size() || !storage_mount_) return;
-    speech_.release_audio();
 
-    auto res = start_play_session(memos_[memo_index],
-                                  &VoiceMemoController::on_play_finished_trampoline, this);
-    if (!res) {
-      res.strip().log_error(TAG, "start_play_session failed");
+    char path[64] = {};
+    if (!memo_store::build_memo_path(memos_[memo_index].filename, path, sizeof(path))) return;
+
+    speech_.release_audio();
+    halpp::BoardPower::set_status_led(true);
+
+    halpp::OggReaderConfig cfg{
+        .volume_pct = volume_pct_,
+        .on_complete = &VoiceMemoController::on_play_complete_trampoline,
+        .ctx = this,
+    };
+    if (EspError err = reader_.start_from_path(path, cfg)) {
+      err.log(TAG, "OggReader start_from_path failed");
+      halpp::BoardPower::set_status_led(false);
       speech_.speak_blocking("Playback failed.", volume_pct_).log_error(TAG, "speak play fail");
       last_activity_us_ = esp_timer_get_time();
       task_.notify();
       return;
     }
 
-    play_session_ = std::move(*res);
     mode_ = Mode::Playing;
     task_.notify();
   }
 
-  void on_play_finished() {
-    if (!play_session_) return;
-    auto sess = std::move(play_session_);
+  void on_play_complete(EspResult<halpp::OggReadStats> res) {
     mode_ = Mode::Menu;
+    halpp::BoardPower::set_status_led(false);
 
-    const bool failed = sess->notify.failed.load(std::memory_order_acquire);
-    const bool stopped_by_user = sess->stopped_by_user;
-    if (!stopped_by_user && !failed) {
-      static constexpr std::array<int16_t, 512> kSilence{};
-      for (int i = 0; i < 3; ++i) {
-        (void)sess->speaker.write(kSilence.data(), kSilence.size() * sizeof(int16_t), 200);
-      }
-    }
-    ESP_LOGI(TAG, "Playback complete (stopped=%d, failed=%d, pcm=%zu B)", stopped_by_user, failed,
-             sess->io_ctx.pcm_bytes_written.load(std::memory_order_relaxed));
-    sess.reset();
-
-    if (stopped_by_user && halpp::BoardPower::is_boot_button_pressed()) {
+    if (res && res->stopped_by_user && halpp::BoardPower::is_boot_button_pressed()) {
       ignore_next_release_ = true;
     }
-    if (failed) {
+    if (!res) {
+      res.strip().log_error(TAG, "Playback failed");
       speech_.speak_blocking("Playback failed.", volume_pct_).log_error(TAG, "speak play fail");
+    } else {
+      ESP_LOGI(TAG, "Playback complete (stopped=%d, pcm=%zu B)", res->stopped_by_user,
+               res->pcm_bytes_written);
     }
 
     last_activity_us_ = esp_timer_get_time();
@@ -899,22 +365,18 @@ class VoiceMemoController {
     const int64_t now_us = esp_timer_get_time();
 
     if (mode_ == Mode::Recording) {
-      if (!level && rec_session_ &&
-          !rec_session_->io_ctx.stop_requested.load(std::memory_order_acquire)) {
+      if (!level && writer_.is_running() && !writer_.stop_requested()) {
         ESP_LOGI(TAG, "BOOT pressed; stopping recording");
-        rec_session_->stopped_by_user = true;
-        rec_session_->io_ctx.stop_requested.store(true, std::memory_order_release);
+        writer_.request_stop();
         halpp::BoardPower::set_status_led(false);
       }
       return;
     }
 
     if (mode_ == Mode::Playing) {
-      if (!level && play_session_ &&
-          !play_session_->io_ctx.stop_requested.load(std::memory_order_acquire)) {
+      if (!level && reader_.is_running() && !reader_.stop_requested()) {
         ESP_LOGI(TAG, "BOOT pressed; stopping playback");
-        play_session_->stopped_by_user = true;
-        play_session_->io_ctx.stop_requested.store(true, std::memory_order_release);
+        reader_.request_stop();
       }
       return;
     }
@@ -981,12 +443,12 @@ class VoiceMemoController {
     }
   }
 
-  static void on_record_finished_trampoline(void* ctx) {
-    if (ctx) static_cast<VoiceMemoController*>(ctx)->on_record_finished();
+  static void on_record_complete_trampoline(EspResult<halpp::OggWriteStats> res, void* ctx) {
+    if (ctx) static_cast<VoiceMemoController*>(ctx)->on_record_complete(res);
   }
 
-  static void on_play_finished_trampoline(void* ctx) {
-    if (ctx) static_cast<VoiceMemoController*>(ctx)->on_play_finished();
+  static void on_play_complete_trampoline(EspResult<halpp::OggReadStats> res, void* ctx) {
+    if (ctx) static_cast<VoiceMemoController*>(ctx)->on_play_complete(res);
   }
 
   static void on_boot_changed_timer(bool level, void* ctx) {
@@ -1007,10 +469,9 @@ class VoiceMemoController {
     if (!self || self->stopping_) return std::nullopt;
 
     if (self->mode_ == Mode::Recording) {
-      if (self->rec_session_ &&
-          !self->rec_session_->io_ctx.stop_requested.load(std::memory_order_acquire)) {
-        self->rec_session_->led_on = !self->rec_session_->led_on;
-        halpp::BoardPower::set_status_led(self->rec_session_->led_on);
+      if (self->writer_.is_running() && !self->writer_.stop_requested()) {
+        self->rec_led_on_ = !self->rec_led_on_;
+        halpp::BoardPower::set_status_led(self->rec_led_on_);
         return kRecordBlinkMs;
       }
       return std::nullopt;
@@ -1084,17 +545,24 @@ class VoiceMemoController {
   MainLoopTask<VoiceMemoController> task_;
   std::optional<halpp::gpio::DebouncedInput> boot_btn_;
 
+  halpp::Es8311Mic mic_;
+  halpp::OggWriter writer_;
+  HeapBuffer<uint8_t> rec_buf_;
+
+  halpp::Es8311 speaker_;
+  halpp::SpeakerAudioSink play_sink_;
+  halpp::OggReader reader_;
+
   Mode mode_ = Mode::Menu;
   PendingAction pending_action_ = PendingAction::None;
   size_t pending_play_index_ = 0;
-  std::unique_ptr<ActiveRecordSession> rec_session_;
-  std::unique_ptr<ActivePlaySession> play_session_;
 
   bool stopping_ = false;
   bool press_active_ = false;
   bool long_triggered_ = false;
   bool ignore_next_release_ = false;
   bool pending_refresh_ = false;
+  bool rec_led_on_ = false;
 
   int64_t last_activity_us_ = 0;
   int64_t long_press_due_us_ = 0;
